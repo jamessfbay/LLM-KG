@@ -1,5 +1,7 @@
 # LLM-KG (knowledge graph)
 
+[Performance comparison](#performance-comparison) · [Install](#install) · [CLI](#cli) · [Agent tools](docs/advanced.md)
+
 When used with NOX, LLM-KG is a context provider only. The `context` command
 emits `context-bundle/2.0` from governed, immutable evidence and never promotes
 a generated answer to a fact.
@@ -123,11 +125,62 @@ This repository implements the local evidence-governed knowledge graph runtime:
 
 Use `llm-kg search` for local, global or hybrid exploration with reranking. See [history, conflicts and agent tools](docs/advanced.md) for bitemporal context, community detection, the offline graph viewer, image similarity, MCP, agent memory and tenant access.
 
-The [retrieval comparison](benchmarks/README.md) covers six upstream projects and three public dataset slices. The [results](benchmarks/results.md) separate in-memory cosine search, hybrid retrieval and a SQLite query with a mock answer provider.
-
 The default LLM provider is deterministic `mock`, so the project can run offline. Set `LLM_KG_PROVIDER=openai` and `OPENAI_API_KEY` to use OpenAI.
 
 OpenAI extraction uses Structured Outputs for claims, evidence, entities, and relations. Malformed OpenAI extraction responses fail clearly by default; set `LLM_KG_OPENAI_FALLBACK_TO_MOCK=true` only when you explicitly want deterministic mock fallback for local experiments.
+
+## Performance comparison
+
+**LLM-KG returned the same five passages in the same order as LightRAG, EdgeQuake and Microsoft GraphRAG on all 240 questions** when the four adapters used identical precomputed vectors. LLM-KG's median cosine lookup took **0.0504 ms**.
+
+The December 28, 2026 run used an Apple M1 Pro and 80 questions each from LongMemEval Oracle, TopoGraphRAG-Bench OCR pages and GraphRAG-Bench medical passages. The three candidate pools contained 208, 359 and 583 records respectively. Each adapter ran three timed passes after warmup, for 7,200 sequential lookups across ten configurations. Quality scores use the first measured pass.
+
+### Vector lookup
+
+| Retrieval component | Recall@5 | Median (ms) | P95 (ms) | Median time relative to LLM-KG |
+|---|---:|---:|---:|---:|
+| LLM-KG · Rust exact cosine | 80.84% | 0.0504 | 0.0832 | 1.00× |
+| LightRAG · NanoVectorDB | 80.84% | 0.0945 | 0.1611 | 1.88× |
+| EdgeQuake · in-memory storage | 80.84% | 0.1577 | 0.2657 | 3.13× |
+| Microsoft GraphRAG · LanceDB | 80.84% | 2.2131 | 3.1177 | 43.91× |
+
+The ratios compare lookup time on small candidate pools. Storage, persistence and API overhead differ. The timings exclude shared embedding generation, index construction, graph extraction and LLM answer generation.
+
+### Lexical, hybrid and persistent retrieval
+
+Recall@5 measures the average fraction of supporting records found in the first five results. MRR@5 rewards placing the first relevant result near the top. Higher scores are better for both.
+
+| Retrieval component | Recall@5 | MRR@5 | Median (ms) | P95 (ms) |
+|---|---:|---:|---:|---:|
+| LLM-KG · lexical + rerank | 77.54% | 0.8083 | 0.0884 | 0.1725 |
+| LLM-KG · vector + lexical + rerank | 80.35% | 0.8147 | 0.1526 | 0.2677 |
+| LLM-KG · SQLite basic query | 79.10% | 0.8279 | 1.1607 | 1.6022 |
+| Graphiti · Relate + rank fusion | 77.51% | 0.7785 | 81.7851 | 161.0606 |
+| Hindsight · pgvector + text + rank fusion | 76.01% | 0.7469 | 7.4691 | 18.5383 |
+| MemoryGraph · local recall | 57.26% | 0.5812 | 155.9041 | 431.0309 |
+
+LLM-KG's SQLite query had the highest MRR@5 in this run, while vector lookup recovered a larger share of the supporting records. The SQLite path used a mock answer provider. Hindsight included database round trips, and MemoryGraph performed its own encoding and filtering. These differences limit direct latency comparisons across products.
+
+### CLI performance on a local workspace
+
+The CLI's `search --mode hybrid` combines local results with graph communities. The in-memory hybrid benchmark above combines vector and lexical matches. On a workspace with **2,714 documents and 25,122 claims**, caching communities reduced repeated CLI search time as follows.
+
+| Search mode | Before caching (ms) | Warm cache (ms) | Speedup |
+|---|---:|---:|---:|
+| Global | 383.86 | 11.39 | 33.7× |
+| Hybrid | 401.79 | 19.12 | 21.0× |
+
+The first global search took **756.54 ms** to build and read the community index. Changes to the underlying records or a claim validity boundary trigger a rebuild. Each median includes process startup and seven runs of one repeated query after warmup. In a separate 300-pair test, authenticated loopback RPC latency stayed effectively unchanged at 0.987 ms before and 0.986 ms after the release.
+
+An earlier [Python 0.2 versus Rust CLI comparison](docs/performance.md#results) measured a 5.40× speedup for local queries on a synthetic graph. Median latency fell from 462.44 to 85.59 ms and peak resident memory fell from 145.56 to 39.09 MiB.
+
+[Per-dataset results](benchmarks/results.md) · [Versions, methods and reproduction steps](benchmarks/README.md) · [Numeric snapshot](benchmarks/run.json.gz)
+
+Recompute the public retrieval tables from the archived rankings and timings with Python 3.11 or newer.
+
+```sh
+python3 benchmarks/report.py --snapshot benchmarks/run.json.gz | diff - benchmarks/results.md
+```
 
 ## Install
 
