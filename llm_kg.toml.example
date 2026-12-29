@@ -26,7 +26,7 @@ enforce_evidence = true
 enforce_relation_trace = true
 
 [ocr]
-# "none" keeps native pypdf extraction only. "openai" renders failed/timeout PDF pages
+# "none" keeps native PDF extraction only. "openai" renders failed/timeout PDF pages
 # and sends page images to OpenAI Vision OCR when OPENAI_API_KEY is available.
 provider = "none"
 model = ""

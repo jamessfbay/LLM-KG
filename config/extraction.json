@@ -1,0 +1,305 @@
+{
+  "$defs": {
+    "ExtractedClaim": {
+      "properties": {
+        "id": {
+          "description": "Stable claim id, preferably claim_<hash>.",
+          "title": "Id",
+          "type": "string"
+        },
+        "text": {
+          "title": "Text",
+          "type": "string"
+        },
+        "source_ids": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Source Ids",
+          "type": "array"
+        },
+        "evidence_ids": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Evidence Ids",
+          "type": "array"
+        },
+        "subject": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Subject"
+        },
+        "predicate": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Predicate"
+        },
+        "object": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Object"
+        },
+        "confidence": {
+          "maximum": 1.0,
+          "minimum": 0.0,
+          "title": "Confidence",
+          "type": "number"
+        },
+        "rationale": {
+          "title": "Rationale",
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "text",
+        "source_ids",
+        "evidence_ids",
+        "subject",
+        "predicate",
+        "object",
+        "confidence",
+        "rationale"
+      ],
+      "title": "ExtractedClaim",
+      "type": "object",
+      "additionalProperties": false
+    },
+    "ExtractedEntity": {
+      "properties": {
+        "id": {
+          "description": "Stable entity id, preferably entity_<hash>.",
+          "title": "Id",
+          "type": "string"
+        },
+        "name": {
+          "title": "Name",
+          "type": "string"
+        },
+        "entity_type": {
+          "title": "Entity Type",
+          "type": "string"
+        },
+        "aliases": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Aliases",
+          "type": "array"
+        },
+        "description": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Description"
+        },
+        "source_ids": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Source Ids",
+          "type": "array"
+        }
+      },
+      "required": [
+        "id",
+        "name",
+        "entity_type",
+        "aliases",
+        "description",
+        "source_ids"
+      ],
+      "title": "ExtractedEntity",
+      "type": "object",
+      "additionalProperties": false
+    },
+    "ExtractedEvidence": {
+      "properties": {
+        "id": {
+          "description": "Stable evidence id, preferably ev_<hash>.",
+          "title": "Id",
+          "type": "string"
+        },
+        "source_id": {
+          "title": "Source Id",
+          "type": "string"
+        },
+        "quote": {
+          "title": "Quote",
+          "type": "string"
+        },
+        "page_number": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Page Number"
+        },
+        "section": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Section"
+        },
+        "source_mode": {
+          "default": "unknown",
+          "enum": [
+            "native_text",
+            "ocr_text",
+            "unknown"
+          ],
+          "title": "Source Mode",
+          "type": "string"
+        },
+        "confidence": {
+          "maximum": 1.0,
+          "minimum": 0.0,
+          "title": "Confidence",
+          "type": "number"
+        }
+      },
+      "required": [
+        "id",
+        "source_id",
+        "quote",
+        "page_number",
+        "section",
+        "source_mode",
+        "confidence"
+      ],
+      "title": "ExtractedEvidence",
+      "type": "object",
+      "additionalProperties": false
+    },
+    "ExtractedRelation": {
+      "properties": {
+        "id": {
+          "description": "Stable relation id, preferably rel_<hash>.",
+          "title": "Id",
+          "type": "string"
+        },
+        "subject_id": {
+          "title": "Subject Id",
+          "type": "string"
+        },
+        "predicate": {
+          "title": "Predicate",
+          "type": "string"
+        },
+        "object_id": {
+          "title": "Object Id",
+          "type": "string"
+        },
+        "claim_ids": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Claim Ids",
+          "type": "array"
+        },
+        "evidence_ids": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Evidence Ids",
+          "type": "array"
+        },
+        "confidence": {
+          "maximum": 1.0,
+          "minimum": 0.0,
+          "title": "Confidence",
+          "type": "number"
+        },
+        "rationale": {
+          "title": "Rationale",
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "subject_id",
+        "predicate",
+        "object_id",
+        "claim_ids",
+        "evidence_ids",
+        "confidence",
+        "rationale"
+      ],
+      "title": "ExtractedRelation",
+      "type": "object",
+      "additionalProperties": false
+    }
+  },
+  "properties": {
+    "claims": {
+      "items": {
+        "$ref": "#/$defs/ExtractedClaim"
+      },
+      "title": "Claims",
+      "type": "array"
+    },
+    "evidence": {
+      "items": {
+        "$ref": "#/$defs/ExtractedEvidence"
+      },
+      "title": "Evidence",
+      "type": "array"
+    },
+    "entities": {
+      "items": {
+        "$ref": "#/$defs/ExtractedEntity"
+      },
+      "title": "Entities",
+      "type": "array"
+    },
+    "relations": {
+      "items": {
+        "$ref": "#/$defs/ExtractedRelation"
+      },
+      "title": "Relations",
+      "type": "array"
+    }
+  },
+  "title": "KnowledgeExtractionOutput",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "claims",
+    "evidence",
+    "entities",
+    "relations"
+  ]
+}

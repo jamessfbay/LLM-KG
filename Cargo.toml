@@ -1,0 +1,36 @@
+[package]
+name = "llm-kg"
+version = "0.3.0"
+edition = "2024"
+rust-version = "1.98"
+default-run = "llm-kg"
+description = "Evidence-governed knowledge graph and NOX context provider"
+include = ["docs/performance.md", "examples/*.rs", "src/**/*.rs", "config/extraction.json", "config/prompts/*.md", "migrations/*.sql", "README.md", "tests/**/*.rs", "tests/fixtures/*.json"]
+
+[dependencies]
+anyhow = "1"
+axum = "0.8"
+base64 = "0.22"
+chrono = { version = "0.4", features = ["serde"] }
+clap = { version = "4", features = ["derive", "env"] }
+indexmap = "2"
+postgres = { version = "0.19", features = ["with-serde_json-1"] }
+native-tls = "0.2"
+postgres-native-tls = "0.5"
+quick-xml = "0.41"
+regex = "1"
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "rustls-tls"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha1 = "0.10"
+sha2 = "0.10"
+subtle = "2"
+tempfile = "3"
+tokio = {version = "1", features = ["rt-multi-thread", "macros", "net", "signal"]}
+toml = "0.8"
+uuid = {version = "1", features = ["v4"]}
+walkdir = "2"
+zip = {version = "0.6", default-features = false, features = ["deflate"]}
+hayro = "0.10"
+pdf-extract = "0.12"
+ctrlc = "3"

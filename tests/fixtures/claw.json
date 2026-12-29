@@ -1,0 +1,52 @@
+{
+  "format": "llm-kg-import",
+  "request_id": "task_demo",
+  "documents": [
+    {
+      "id": "doc_demo",
+      "title": "Demo Staff Report",
+      "source_path": "https://example.test/staff-report",
+      "source_type": "md",
+      "content": "The project has an appeal filing.",
+      "hash": "hash_demo",
+      "metadata": {
+        "source_url": "https://example.test/staff-report"
+      }
+    }
+  ],
+  "evidence": [
+    {
+      "id": "ev_demo",
+      "source_id": "doc_demo",
+      "quote": "The project has an appeal filing.",
+      "url": "https://example.test/staff-report",
+      "source_mode": "native_text",
+      "confidence": 0.91,
+      "source_content_hash": "hash_demo",
+      "quote_start": 0,
+      "quote_end": 33,
+      "review_state": "auto_accepted"
+    }
+  ],
+  "claims": [
+    {
+      "id": "claim_demo",
+      "text": "The project has an appeal filing.",
+      "source_ids": [
+        "doc_demo"
+      ],
+      "evidence_ids": [
+        "ev_demo"
+      ],
+      "confidence": 0.91,
+      "status": "active",
+      "review_state": "auto_accepted"
+    }
+  ],
+  "missing_data": [
+    "permit history"
+  ],
+  "recommended_next_actions": [
+    "review appeal packet"
+  ]
+}

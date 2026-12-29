@@ -43,7 +43,7 @@
 
   <rect class="box source" x="68" y="284" width="194" height="88"/>
   <text class="label" x="90" y="316">PDF Text Layer</text>
-  <text class="small" x="90" y="339">Native pypdf extraction</text>
+  <text class="small" x="90" y="339">Rust PDF extraction</text>
   <text class="small" x="90" y="360">OpenAI Vision OCR fallback</text>
 
   <rect class="box source" x="68" y="406" width="194" height="102"/>

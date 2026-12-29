@@ -104,7 +104,7 @@ An internal agent can use LLM-KG as long-term memory for product, research, oper
 This repository implements the local evidence-governed knowledge graph runtime:
 
 - Source readers for `.txt`, `.md`, `.docx`, and `.pdf`.
-- Pydantic models for documents, text units, wiki pages, claims, evidence, entities, relations, embeddings, query hits, and lint issues.
+- Rust types with Serde validation for documents, text units, wiki pages, claims, evidence, entities, relations, embeddings, query hits, and lint issues.
 - Deterministic `mock` LLM provider for offline development and tests.
 - Optional OpenAI provider for wiki generation, strict structured extraction, and answers.
 - Optional OpenAI Vision OCR fallback for PDF pages where native text extraction fails or times out.
@@ -129,9 +129,29 @@ OpenAI extraction uses Structured Outputs for claims, evidence, entities, and re
 
 ## Install
 
+The project uses Rust 1.98.0, selected by `rust-toolchain.toml`. Install Rust with rustup and a native linker. On Linux, install the OpenSSL development headers and pkg-config for PostgreSQL TLS. Cargo installs both `llm-kg` and `llm-kg-rpc`.
+
 ```bash
-python3 -m pip install -e ".[dev]"
+cargo install --path . --locked
 ```
+
+For a local build, use `cargo build --release --locked` and run either executable from `target/release/`. The binaries include the default prompts, extraction schema and migrations. Files in the workspace's `config/prompts/` take precedence.
+
+### Upgrading from 0.2
+
+Replace calls to `python -m llm_kg` with `llm-kg`. Update any Python API callers to use the Rust library, CLI JSON output, or the NOX context RPC. The Rust release does not install a Python module. Existing TOML files, JSONL records, Markdown pages and operation receipts can stay in place. Run `llm-kg db migrate` before using an existing PostgreSQL workspace. Migration 006 adds decision and import provenance to reasoning traces. The supplied vector column expects 1536 dimensions.
+
+### Checks
+
+See [local CLI performance](docs/performance.md) for measurements against Python 0.2 and instructions for reproducing the comparison.
+
+```bash
+cargo fmt --all -- --check
+cargo clippy --locked --all-targets -- -D warnings
+cargo test --locked
+```
+
+To include loopback HTTP, simulated model responses, OCR and database integration, point `LLM_KG_TEST_DATABASE_URL` at a dedicated disposable PostgreSQL database with pgvector and run `cargo test --locked -- --include-ignored`. The integration suite applies migrations and writes test data. No live provider keys are required.
 
 ## PostgreSQL + pgvector
 
@@ -150,8 +170,8 @@ export LLM_KG_DATABASE_URL="postgresql://llm_kg:llm_kg@localhost:54329/llm_kg"
 Apply migrations:
 
 ```bash
-python -m llm_kg db init
-python -m llm_kg db status
+llm-kg db init
+llm-kg db status
 ```
 
 When `LLM_KG_DATABASE_URL` or `[database].url` is configured, ingest writes to PostgreSQL+pgvector and also exports Markdown/JSONL for inspection. Without a database URL, the project falls back to the original local Markdown/JSONL behavior.
@@ -159,26 +179,39 @@ When `LLM_KG_DATABASE_URL` or `[database].url` is configured, ingest writes to P
 ## CLI
 
 ```bash
-python -m llm_kg ingest raw_sources/markdown/example.md
-python -m llm_kg query "What policies affect Housing Project Alpha?" --mode local
-python -m llm_kg query "What evidence mentions SB 330?" --mode basic
-python -m llm_kg verify claim claim_123
-python -m llm_kg verify relation rel_123
-python -m llm_kg trace claim claim_123
-python -m llm_kg trace query trace_123
-python -m llm_kg traces list
-python -m llm_kg propose relation rel_123 --change change.json
-python -m llm_kg apply-plan approved-plan.json
-python -m llm_kg lint
-python -m llm_kg stats
-python -m llm_kg cross-validate --providers gemini,xai --limit 20 --output cross_validation.json
+llm-kg ingest raw_sources/markdown/example.md
+llm-kg query "What policies affect Housing Project Alpha?" --mode local
+llm-kg query "What evidence mentions SB 330?" --mode basic
+llm-kg verify claim claim_123
+llm-kg verify relation rel_123
+llm-kg trace claim claim_123
+llm-kg trace query trace_123
+llm-kg traces list
+llm-kg traces export trace_123
+llm-kg context "What is the filing status?" --top-k 5
+llm-kg propose relation rel_123 --change change.json
+llm-kg export-proposal prop_123
+llm-kg apply-plan approved-plan.json
+llm-kg lint
+llm-kg stats
+llm-kg cross-validate --providers gemini,xai --limit 20 --output cross_validation.json
 ```
 
 Use `--json` for structured output:
 
 ```bash
-python -m llm_kg --json query "What evidence mentions SB 330?"
+llm-kg --json query "What evidence mentions SB 330?"
 ```
+
+Try an offline import in a fresh workspace using the included CLAW fixture.
+
+```bash
+workspace=$(mktemp -d)
+LLM_KG_DATABASE_URL="" LLM_KG_PROVIDER=mock llm-kg --workspace "$workspace" ingest tests/fixtures/claw.json
+llm-kg --workspace "$workspace" --json context "appeal"
+```
+
+The context provider requires active, accepted claims and evidence bound to a matching document hash and exact quote offsets. Offsets count Unicode characters. A citation without offsets may appear in query results but stays out of decision facts.
 
 CLAW `llm-kg-import` payloads return `ingest_status: ingested` only when both claims and evidence are present. Empty structured imports return `ingest_status: empty_import`, allowing decision runtimes to keep the case blocked instead of treating an empty write as verified knowledge.
 
@@ -204,6 +237,7 @@ Reasoning traces may carry decision/run/step IDs, import request ID, input claim
 - `LLM_KG_ONTOLOGY_PROFILE`: ontology profile; currently `generic`.
 - `LLM_KG_ENFORCE_EVIDENCE`: require claims to have traceable evidence.
 - `LLM_KG_ENFORCE_RELATION_TRACE`: require relations to have entity refs plus claim/evidence trace.
+- `LLM_KG_PDF_PAGE_TIMEOUT_SECONDS` controls the native extraction deadline for each page and defaults to 2 seconds.
 - `LLM_KG_OCR_PROVIDER`: `none` or `openai`; defaults to `none`.
 - `LLM_KG_OCR_MODEL`: OpenAI Vision OCR model; defaults to the configured OpenAI model.
 - `LLM_KG_OCR_MAX_PAGES`: maximum timeout/failed PDF pages to send to OCR; defaults to `25`.
@@ -216,14 +250,14 @@ Reasoning traces may carry decision/run/step IDs, import request ID, input claim
 
 ## PDF OCR And Extraction Quality
 
-PDF ingest first tries native text extraction with page-level timeout protection. When OCR is enabled, pages that fail or time out are rendered with PyMuPDF and sent to OpenAI Vision OCR. The resulting source text keeps explicit page markers such as:
+The CLI uses pdf-extract in an isolated Rust process for each page and stops the process on timeout. The Rust library uses an in-process worker with a receive timeout. When OCR is enabled, pages that fail or time out are rendered with Hayro and sent to OpenAI Vision OCR. The resulting source text keeps explicit page markers such as:
 
 ```text
 [Page 12 | ocr_text | provider=openai]
 ...
 ```
 
-Evidence records preserve `page_number` and `source_mode`, and source wiki pages include an extraction coverage summary. `python -m llm_kg stats` reports extraction quality metrics such as PDF page coverage, OCR evidence count, claims with evidence, claims with page numbers, noisy entity ratio, and relation validity. `python -m llm_kg lint` warns when PDF evidence lacks page numbers or page coverage is low.
+Evidence records preserve `page_number` and `source_mode`, and source wiki pages include an extraction coverage summary. `llm-kg stats` reports extraction quality metrics such as PDF page coverage, OCR evidence count, claims with evidence, claims with page numbers, noisy entity ratio, and relation validity. `llm-kg lint` warns when PDF evidence lacks page numbers or page coverage is low.
 
 ## Multi-LLM Cross-Validation
 
@@ -237,12 +271,12 @@ Evidence records preserve `page_number` and `source_mode`, and source wiki pages
 Run:
 
 ```bash
-python -m llm_kg cross-validate --providers gemini,xai --limit 20 --output cross_validation.json
+llm-kg cross-validate --providers gemini,xai --limit 20 --output cross_validation.json
 ```
 
 The run is stored in `graph_store/cross_validation_runs.jsonl`. If `--output` is set, the same structured result is also written to that JSON file. Consensus verdicts are:
 
-- `accepted`: all successful validators fully support the claim and citation.
+- `accepted`: at least two independent validators support the claim and citation, with no dissenting review.
 - `needs_review`: validators disagree or flag citation/planning usefulness issues.
 - `rejected`: validators do not support the claim.
 - `error`: no validator completed successfully for the claim.
@@ -309,20 +343,32 @@ Do not put secrets in `llm_kg.toml`. Keep provider API keys in the environment.
 - Graph records are written to `graph_store/nodes.jsonl`, `edges.jsonl`, `claims.jsonl`, `evidence.jsonl`, `wiki_pages.jsonl`, `reasoning_traces.jsonl`, `cross_validation_runs.jsonl`, `proposals.jsonl`, and `audit_events.jsonl`.
 - When configured, PostgreSQL stores `documents`, `text_units`, `wiki_pages`, `claims`, `evidence`, `entities`, `relationships`, `embeddings`, `reasoning_traces`, `ontology_schemas`, `update_proposals`, and `audit_events`.
 
-## Python API
+## Rust API
 
-```python
-from pathlib import Path
-from llm_kg import ingest_source, query_knowledge, lint_workspace, verify_object, trace_object, trace_query, cross_validate_claims
+```rust
+use llm_kg::{Settings, build_context_bundle};
+use std::path::Path;
 
-ingest_source(Path("raw_sources/markdown/example.md"), workspace=Path("."))
-result = query_knowledge("What affects the project?", workspace=Path("."))
-verification = verify_object("claim", "claim_123", workspace=Path("."))
-trace = trace_object("claim", "claim_123", workspace=Path("."))
-query_trace = trace_query(result.trace_id, workspace=Path(".")) if result.trace_id else None
-validation = cross_validate_claims(workspace=Path("."), providers=["gemini", "xai"], limit=20)
-issues = lint_workspace(Path("."))
+fn main() -> anyhow::Result<()> {
+    let settings = Settings::from_env(None)?;
+    let ingest = settings.ingest_source(Path::new("raw_sources/markdown/example.md"))?;
+    if let Some(claim) = ingest.claims.first() {
+        let check = settings.verify_claim(&claim.id)?;
+        let trace = settings.trace_object("claim", &claim.id)?;
+        println!("Valid {} with {} trace nodes", check.valid, trace.nodes.len());
+    }
+    let result = settings.query_knowledge("What affects the project?", 5, "local", true)?;
+    if let Some(id) = result.trace_id {
+        let exported = settings.export_reasoning_trace(&id)?;
+        println!("{exported}");
+    }
+    let bundle = build_context_bundle("appeal", &settings.workspace, 5)?;
+    println!("{} governed facts", bundle.facts.len());
+    Ok(())
+}
 ```
+
+`Settings` also exposes `verify_object`, `trace_query`, `list_reasoning_traces`, `create_proposal`, `export_proposal`, `import_kee_decision`, `apply_update_plan`, `apply_kee_plan`, `cross_validate_claims`, `lint_workspace` and `stats`. Custom providers can implement `LanguageModel` or `ClaimValidator` for `ingest_with` and `validate_with`. Database and provider calls are synchronous. Use a blocking worker when calling them from an async runtime.
 
 ## Persistent NOX Runtime v3.5 RPC
 

@@ -11,3 +11,5 @@ tmp/
 graph_store/
 wiki/
 .llm_kg/
+
+/target/
