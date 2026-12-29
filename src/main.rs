@@ -9,6 +9,7 @@ use std::{
     process::ExitCode,
 };
 
+type Time = chrono::DateTime<chrono::Utc>;
 #[derive(Parser)]
 #[command(name = "llm-kg", version, about = "Evidence-governed knowledge graph")]
 struct Cli {
@@ -42,6 +43,62 @@ struct Export {
 
 #[derive(Subcommand)]
 enum Command {
+    /// Capture the initial knowledge-time checkpoint.
+    TimelineInit,
+    /// Report competing values for active single-valued predicates.
+    Conflicts {
+        #[arg(long)]
+        valid_at: Option<Time>,
+    },
+    /// Explore local passages and graph communities with reranking.
+    Search {
+        question: String,
+        #[arg(long,default_value="auto",value_parser=["local","basic","global","hybrid","auto"])]
+        mode: String,
+        #[arg(long, default_value_t = 5)]
+        top_k: usize,
+    },
+    /// Cluster evidence-backed facts.
+    Communities,
+    /// Write a new standalone interactive HTML atlas.
+    Graph {
+        #[arg(long)]
+        output: PathBuf,
+    },
+    /// Retain an agent observation and refresh advisory patterns.
+    Remember {
+        agent: String,
+        text: String,
+        #[arg(long,default_value="note",value_parser=["note","success","failure"])]
+        outcome: String,
+    },
+    /// Search one agent's observations.
+    Recall {
+        agent: String,
+        question: String,
+        #[arg(long, default_value_t = 5)]
+        top_k: usize,
+    },
+    /// Remove one observation and refresh patterns.
+    Forget { agent: String, id: String },
+    /// List recurring observations and outcomes.
+    Reflect { agent: String },
+    /// Index a JPEG or PNG image.
+    ImageAdd { path: PathBuf },
+    /// Find images with similar colors and layout.
+    ImageSearch {
+        path: PathBuf,
+        #[arg(long, default_value_t = 5)]
+        top_k: usize,
+    },
+    /// Serve MCP tools via stdin/stdout. Read-only by default.
+    Mcp {
+        #[arg(long, default_value = "default")]
+        agent: String,
+        #[arg(long)]
+        write: bool,
+    },
+
     /// Find matching claims and other values across verified document sources.
     Corroborate { claim_id: String },
     /// Export traces, audit events and receipts to a new directory.
@@ -61,6 +118,10 @@ enum Command {
     /// Build governed context without generating an answer.
     Context {
         question: String,
+        #[arg(long)]
+        valid_at: Option<Time>,
+        #[arg(long)]
+        known_at: Option<Time>,
         #[arg(long, default_value_t = 5)]
         top_k: usize,
     },
@@ -224,6 +285,18 @@ impl Command {
             Self::Verify(_) => "verify",
             Self::Trace { .. } => "trace",
             Self::Traces { .. } => "traces",
+            Self::TimelineInit => "timeline-init",
+            Self::Conflicts { .. } => "conflicts",
+            Self::Search { .. } => "search",
+            Self::Communities => "communities",
+            Self::Graph { .. } => "graph",
+            Self::Remember { .. } => "remember",
+            Self::Recall { .. } => "recall",
+            Self::Forget { .. } => "forget",
+            Self::Reflect { .. } => "reflect",
+            Self::ImageAdd { .. } => "image-add",
+            Self::ImageSearch { .. } => "image-search",
+            Self::Mcp { .. } => "mcp",
             Self::Context { .. } => "context",
             Self::Lint => "lint",
             Self::Stats => "stats",
@@ -259,6 +332,39 @@ fn run(cli: Cli) -> Result<u8> {
     }
     macro_rules! show{($v:expr,$body:block)=>{if cli.json{print_json(&$v)?}else $body}}
     match cli.command {
+        Command::TimelineInit => print_json(&s.store().begin_history()?)?,
+        Command::Conflicts { valid_at } => print_json(
+            &s.store()
+                .conflicts(valid_at.unwrap_or_else(chrono::Utc::now))?,
+        )?,
+        Command::Search {
+            question,
+            mode,
+            top_k,
+        } => print_json(&s.search(&question, &mode, top_k)?)?,
+        Command::Communities => print_json(&s.store().communities()?)?,
+        Command::Graph { output } => {
+            s.store().export_graph(&output)?;
+            print_json(&json!({"output":output}))?
+        }
+        Command::Remember {
+            agent,
+            text,
+            outcome,
+        } => print_json(&json!({"id":s.store().remember(&agent,&text,&outcome)?}))?,
+        Command::Recall {
+            agent,
+            question,
+            top_k,
+        } => print_json(&s.store().recall(&agent, &question, top_k)?)?,
+        Command::Forget { agent, id } => {
+            print_json(&json!({"deleted":s.store().forget(&agent,&id)?}))?
+        }
+        Command::Reflect { agent } => print_json(&s.store().reflections(&agent)?)?,
+        Command::ImageAdd { path } => print_json(&json!({"id":s.store().image_add(&path)?}))?,
+        Command::ImageSearch { path, top_k } => print_json(&s.store().image_search(&path, top_k)?)?,
+        Command::Mcp { agent, write } => mcp::run(s.workspace, agent, write)?,
+
         Command::Corroborate { claim_id } => print_json(&s.corroborate(&claim_id)?)?,
         Command::ExportHistory { destination } => {
             s.store().export_history(&destination)?;
@@ -307,8 +413,22 @@ fn run(cli: Cli) -> Result<u8> {
                 }
             });
         }
-        Command::Context { question, top_k } => {
-            let r = build_context_bundle(&question, &s.workspace, top_k)?;
+        Command::Context {
+            question,
+            top_k,
+            valid_at,
+            known_at,
+        } => {
+            let r = if valid_at.is_some() || known_at.is_some() {
+                s.store().context_at(
+                    &question,
+                    top_k,
+                    valid_at.unwrap_or_else(chrono::Utc::now),
+                    known_at,
+                )?
+            } else {
+                build_context_bundle(&question, &s.workspace, top_k)?
+            };
             show!(r, {
                 println!(
                     "Context facts: {}; unknowns: {}",

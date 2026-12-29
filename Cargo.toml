@@ -5,7 +5,7 @@ edition = "2024"
 rust-version = "1.98"
 default-run = "llm-kg"
 description = "Evidence-governed knowledge graph and NOX context provider"
-include = ["docs/performance.md", "examples/*.rs", "src/**/*.rs", "config/extraction.json", "config/prompts/*.md", "migrations/*.sql", "README.md", "tests/**/*.rs", "tests/fixtures/*.json"]
+include = ["src/graph.html", "docs/performance.md", "docs/advanced.md", "docs/atlas.png", "benchmarks/*.md", "examples/*.rs", "src/**/*.rs", "config/extraction.json", "config/prompts/*.md", "migrations/*.sql", "README.md", "tests/**/*.rs", "tests/fixtures/*.json"]
 
 [dependencies]
 anyhow = "1"
@@ -37,3 +37,4 @@ ctrlc = "3"
 
 arc-swap = "1.9"
 rusqlite = { version = "0.41", features = ["bundled"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }

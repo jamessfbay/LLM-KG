@@ -121,7 +121,9 @@ This repository implements the local evidence-governed knowledge graph runtime:
 - JSONL graph output in `graph_store/`.
 - CLI commands for ingest, query, lint, stats, and database migration/status.
 
-This is a GraphRAG-inspired Local+Vector implementation. It supports chunking, extraction, embeddings, basic vector RAG, and local entity-aware retrieval. Community detection, global search, and DRIFT search are reserved for later expansion.
+Use `llm-kg search` for local, global or hybrid exploration with reranking. See [history, conflicts and agent tools](docs/advanced.md) for bitemporal context, community detection, the offline graph viewer, image similarity, MCP, agent memory and tenant access.
+
+The [retrieval comparison](benchmarks/README.md) covers six upstream projects and three public dataset slices. The [results](benchmarks/results.md) separate in-memory cosine search, hybrid retrieval and a SQLite query with a mock answer provider.
 
 The default LLM provider is deterministic `mock`, so the project can run offline. Set `LLM_KG_PROVIDER=openai` and `OPENAI_API_KEY` to use OpenAI.
 

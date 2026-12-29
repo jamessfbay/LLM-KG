@@ -1,23 +1,33 @@
 //! Local evidence-governed knowledge graph and NOX context provider.
+mod access;
 mod chunks;
 mod database;
 mod extraction;
 mod governance;
 mod index;
 mod ingest;
+mod insights;
+pub mod mcp;
+pub use insights::{Community, Link};
 mod layout;
 mod ledger;
+mod memory;
+pub use memory::Memory;
 pub mod models;
 mod ontology;
+mod visual;
 pub use ontology::OntologyIssue;
 mod providers;
 mod quality;
+mod ranking;
+pub use ranking::{PassageIndex, VectorIndex};
 pub mod readers;
 mod retrieval;
 pub mod rpc;
 pub mod runtime;
 mod settings;
 mod storage;
+mod timeline;
 mod validation;
 mod wiki;
 

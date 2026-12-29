@@ -1,0 +1,8 @@
+[package]
+name="eq-run"
+edition="2024"
+version="0.1.0"
+[dependencies]
+edgequake-storage={path="../edge/edgequake/crates/edgequake-storage"}
+serde_json="1"
+tokio={version="1",features=["macros","rt"]}

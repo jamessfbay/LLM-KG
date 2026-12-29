@@ -70,7 +70,9 @@ fn fingerprint(store: &Store, ty: &str) -> Result<String> {
         .find(|f| kind(f) == Some(ty))
         .context("Unknown index")?;
     let version = stamp(&store.0.join("graph_store").join(file))?;
-    Ok(if ty == "document" {
+    Ok(if ty == "claim" {
+        format!("slots-1:{version}")
+    } else if ty == "document" {
         format!("layout-2:{version}")
     } else {
         version
@@ -102,6 +104,8 @@ fn open(store: &Store) -> Result<Connection> {
     CREATE TABLE IF NOT EXISTS generation(kind TEXT PRIMARY KEY,stamp TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS records(seq INTEGER PRIMARY KEY,kind TEXT NOT NULL,id TEXT NOT NULL,body TEXT NOT NULL,len INTEGER,UNIQUE(kind,id));
     CREATE INDEX IF NOT EXISTS by_source ON records(json_extract(body,'$.source_id')) WHERE kind='evidence';
+    CREATE TABLE IF NOT EXISTS slots(slot TEXT,seq INTEGER PRIMARY KEY);
+    CREATE INDEX IF NOT EXISTS slots_by_name ON slots(slot);
     CREATE INDEX IF NOT EXISTS by_key ON records(seq,id);
     CREATE INDEX IF NOT EXISTS lengths ON records(kind,len);
     CREATE TABLE IF NOT EXISTS posting(term TEXT,seq INTEGER,kind TEXT,tf INTEGER,len INTEGER,ctx INTEGER,PRIMARY KEY(term,seq)) WITHOUT ROWID;
@@ -124,6 +128,8 @@ fn mark(db: &Connection, ty: &str, ver: &str) -> Result<()> {
     Ok(())
 }
 fn remove(db: &Connection, seq: i64) -> Result<()> {
+    db.prepare_cached("DELETE FROM slots WHERE seq=?")?
+        .execute([seq])?;
     db.prepare_cached("DELETE FROM posting WHERE seq=?")?
         .execute([seq])?;
     db.prepare_cached("DELETE FROM adjacency WHERE seq=?")?
@@ -164,6 +170,12 @@ fn put(db: &Connection, ty: &str, key: &str, v: Value) -> Result<()> {
         *freq.entry(word).or_default() += 1;
     }
     if ty == "claim" {
+        if !v["predicate"].is_null()
+            && let Some(key) = timeline::slot(&from_value(v.clone())?)
+        {
+            db.prepare_cached("INSERT INTO slots VALUES(?,?)")?
+                .execute(params![key, seq])?;
+        }
         for field in ["subject", "predicate", "object"] {
             for w in index_tokens(string(&v[field])) {
                 freq.entry(w).or_default();
@@ -249,7 +261,10 @@ fn rebuild(db: &Connection, store: &Store, ty: &str) -> Result<()> {
         db.execute("DELETE FROM records WHERE kind=?", [name])?;
     }
     match ty {
-        "claim" => insert(db, ty, &store.load::<Claim>()?)?,
+        "claim" => {
+            db.execute("DELETE FROM slots", [])?;
+            insert(db, ty, &store.load::<Claim>()?)?;
+        }
         "evidence" => insert(db, ty, &store.load::<Evidence>()?)?,
         "document" => insert(db, ty, &store.load::<Document>()?)?,
         "entity" => insert(db, ty, &store.load::<Entity>()?)?,
@@ -309,6 +324,22 @@ impl Search {
             .query_row([ty, id], |r| r.get::<_, String>(0))
             .optional()?;
         Ok(value.map(|v| serde_json::from_str(&v)).transpose()?)
+    }
+    pub fn candidate(&self, id: &str, t: chrono::DateTime<Utc>) -> Result<Claim> {
+        let mut c: Claim = self.get("claim", id)?.context("Missing indexed claim")?;
+        if let Some(key) = timeline::slot(&c) {
+            let mut stmt = self
+                .db
+                .prepare_cached("SELECT body FROM slots JOIN records USING(seq) WHERE slot=?")?;
+            let mut rows = stmt.query([key])?;
+            while let Some(row) = rows.next()? {
+                let d: Claim = serde_json::from_str(row.get_ref(0)?.as_str()?)?;
+                if timeline::clash(&c, &d, t) {
+                    c.conflicts_with.push(d.id)
+                }
+            }
+        }
+        Ok(c)
     }
     pub fn ranked(&self, query: &HashSet<String>) -> Result<Vec<String>> {
         let mut scores = HashMap::<String, i64>::new();

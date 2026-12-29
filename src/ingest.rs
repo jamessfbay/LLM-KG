@@ -95,6 +95,7 @@ impl Settings {
         }
         let store = self.store();
         let _write = index::write_lock(&store.0)?;
+        timeline::baseline(&store)?;
         store.publish(&r.wiki_pages, message)?;
         let mut docs = vec![r.document.clone()];
         docs.extend_from_slice(extra);
@@ -110,7 +111,7 @@ impl Settings {
             store.upsert_locked(&r.entities)?;
             store.upsert_locked(&r.relations)?
         }
-        Ok(())
+        timeline::record(&store, &docs, &r.claims, &r.evidence)
     }
 
     pub fn ingest_import_payload(&self, path: &Path, p: &Value) -> Result<IngestResult> {

@@ -20,16 +20,18 @@ pub fn build_context_bundle(
 ) -> Result<ContextBundle> {
     let query = terms(question);
     if query.is_empty() || top_k == 0 {
-        return bundle(question, top_k, std::iter::empty(), |_| Ok(None));
+        return bundle(question, top_k, Utc::now(), std::iter::empty(), |_| {
+            Ok(None)
+        });
     }
     let index = Search::new(&Store(workspace.into()), false)?;
     let ranked = index.ranked(&query)?;
+    let now = Utc::now();
     bundle(
         question,
         top_k,
-        ranked
-            .into_iter()
-            .map(|id| index.get("claim", &id)?.context("Missing indexed claim")),
+        now,
+        ranked.into_iter().map(|id| index.candidate(&id, now)),
         |id| {
             if let Some(e) = index.get::<Evidence>("evidence", id)?
                 && let Some(d) = index.get::<Document>("document", &e.source_id)?
@@ -51,14 +53,21 @@ struct Snapshot {
     evidence: Arc<IndexMap<String, Evidence>>,
 }
 struct ClaimIndex {
+    slots: HashMap<String, Vec<usize>>,
     rows: Vec<Claim>,
     postings: HashMap<String, Vec<usize>>,
 }
 impl ClaimIndex {
     fn load(store: &Store) -> Result<Self> {
-        let rows = store.load::<Claim>()?;
+        Ok(Self::from_rows(store.load::<Claim>()?))
+    }
+    fn from_rows(rows: Vec<Claim>) -> Self {
+        let mut slots = HashMap::<String, Vec<usize>>::new();
         let mut postings = HashMap::<String, Vec<usize>>::new();
         for (i, c) in rows.iter().enumerate() {
+            if let Some(key) = timeline::slot(c) {
+                slots.entry(key).or_default().push(i)
+            }
             let mut keys: HashSet<_> = index_tokens(&c.text).into_iter().collect();
             for field in [&c.subject, &c.predicate, &c.object].into_iter().flatten() {
                 keys.extend(index_tokens(field));
@@ -67,7 +76,11 @@ impl ClaimIndex {
                 postings.entry(key).or_default().push(i);
             }
         }
-        Ok(Self { rows, postings })
+        Self {
+            slots,
+            rows,
+            postings,
+        }
     }
 }
 #[derive(Default)]
@@ -128,37 +141,73 @@ impl LiveIndex {
                 s
             }
         };
-        let mut count = HashMap::<usize, usize>::new();
-        for w in terms(question) {
-            for &i in snap.claims.postings.get(&w).into_iter().flatten() {
-                *count.entry(i).or_default() += 1;
-            }
-        }
-        let mut ranked: Vec<_> = count.into_iter().collect();
-        ranked.sort_unstable_by(|a, b| {
-            b.1.cmp(&a.1)
-                .then_with(|| snap.claims.rows[a.0].id.cmp(&snap.claims.rows[b.0].id))
-        });
-        bundle(
+        from_snapshot(
             question,
             k,
-            ranked
-                .into_iter()
-                .map(|(i, _)| Ok(snap.claims.rows[i].clone())),
-            |id| {
-                Ok(snap.evidence.get(id).and_then(|e| {
-                    snap.docs
-                        .get(&e.source_id)
-                        .map(|d| (e.clone(), Cow::Borrowed(d)))
-                }))
-            },
+            Utc::now(),
+            &snap.claims,
+            &snap.evidence,
+            &snap.docs,
         )
     }
 }
-
+pub(crate) fn snapshot_context(
+    q: &str,
+    k: usize,
+    t: chrono::DateTime<Utc>,
+    rows: Vec<Claim>,
+    ev: &IndexMap<String, Evidence>,
+    docs: &IndexMap<String, Document>,
+) -> Result<ContextBundle> {
+    from_snapshot(q, k, t, &ClaimIndex::from_rows(rows), ev, docs)
+}
+fn from_snapshot(
+    question: &str,
+    k: usize,
+    now: chrono::DateTime<Utc>,
+    claims: &ClaimIndex,
+    ev: &IndexMap<String, Evidence>,
+    docs: &IndexMap<String, Document>,
+) -> Result<ContextBundle> {
+    let mut count = HashMap::<usize, usize>::new();
+    for w in terms(question) {
+        for &i in claims.postings.get(&w).into_iter().flatten() {
+            *count.entry(i).or_default() += 1;
+        }
+    }
+    let mut ranked: Vec<_> = count.into_iter().collect();
+    ranked.sort_unstable_by(|a, b| {
+        b.1.cmp(&a.1)
+            .then_with(|| claims.rows[a.0].id.cmp(&claims.rows[b.0].id))
+    });
+    bundle(
+        question,
+        k,
+        now,
+        ranked.into_iter().map(|(i, _)| {
+            let mut c = claims.rows[i].clone();
+            if let Some(key) = timeline::slot(&c) {
+                for &j in &claims.slots[&key] {
+                    let d = &claims.rows[j];
+                    if timeline::clash(&c, d, now) {
+                        c.conflicts_with.push(d.id.clone())
+                    }
+                }
+            }
+            Ok(c)
+        }),
+        |id| {
+            Ok(ev.get(id).and_then(|e| {
+                docs.get(&e.source_id)
+                    .map(|d| (e.clone(), Cow::Borrowed(d)))
+            }))
+        },
+    )
+}
 fn bundle<'a>(
     question: &str,
     top_k: usize,
+    valid_at: chrono::DateTime<Utc>,
     ranked: impl Iterator<Item = Result<Claim>>,
     mut pair: impl FnMut(&str) -> Result<Option<(Evidence, Cow<'a, Document>)>>,
 ) -> Result<ContextBundle> {
@@ -185,8 +234,8 @@ fn bundle<'a>(
             "is not an accepted active fact"
         } else if !c.conflicts_with.is_empty() {
             "has unresolved conflicts"
-        } else if c.valid_from.is_some_and(|t| t > captured_at)
-            || c.valid_to.is_some_and(|t| t <= captured_at)
+        } else if c.valid_from.is_some_and(|t| t > valid_at)
+            || c.valid_to.is_some_and(|t| t <= valid_at)
         {
             "is outside its validity window"
         } else if let Some((e, d)) = valid()? {

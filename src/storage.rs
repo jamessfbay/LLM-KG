@@ -89,7 +89,13 @@ impl Store {
             return ledger::append(self, items);
         }
         let _guard = index::write_lock(&self.0)?;
-        self.upsert_locked(items)
+        if timeline::tracked::<T>() {
+            timeline::baseline(self)?;
+            self.upsert_locked(items)?;
+            timeline::single(self, items)
+        } else {
+            self.upsert_locked(items)
+        }
     }
     pub(crate) fn upsert_locked<T: Record>(&self, items: &[T]) -> Result<()> {
         let stamp = index::before::<T>(self)?;

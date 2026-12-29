@@ -325,3 +325,79 @@ fn rpc_fresh_keys_reload_governance_while_retries_replay() -> Result<()> {
     assert_eq!(invoke(from_value(old)?, &dest).unwrap()["replayed"], true);
     Ok(())
 }
+
+#[test]
+#[ignore = "requires loopback sockets"]
+fn rpc_isolates_receipts_snapshots_and_health_tokens() -> Result<()> {
+    struct Server(std::process::Child);
+    impl Drop for Server {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+    let (dir, mut s) = workspace();
+    s.workspace = dir.path().join("tenants/blue");
+    s.ingest_import_payload(&dir.path().join("example.json"), &claw())?;
+    let policy = dir.path().join("policy.json");
+    fs::write(
+        &policy,
+        json!([
+            {"tenant":"blue","role":"reader","token_env":"BLUE"},
+            {"tenant":"red","role":"reader","token_env":"RED"},
+            {"tenant":"blue","role":"health","token_env":"PROBE"}
+        ])
+        .to_string(),
+    )?;
+    let port = TcpListener::bind("127.0.0.1:0")?.local_addr()?.port();
+    let _server = Server(
+        Command::new(env!("CARGO_BIN_EXE_llm-kg-rpc"))
+            .env_clear()
+            .env("LLM_KG_TENANTS", policy)
+            .env("BLUE", "b".repeat(40))
+            .env("RED", "r".repeat(40))
+            .env("PROBE", "p".repeat(40))
+            .arg("--workspace")
+            .arg(dir.path())
+            .arg("--port")
+            .arg(port.to_string())
+            .spawn()?,
+    );
+    let client = reqwest::blocking::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(3))
+        .build()?;
+    let url = format!("http://127.0.0.1:{port}");
+    for _ in 0..100 {
+        if client
+            .get(format!("{url}/healthz"))
+            .bearer_auth("p".repeat(40))
+            .send()
+            .is_ok_and(|r| r.status() == 200)
+        {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let payload = request();
+    let send = |key: &str| {
+        client
+            .post(format!("{url}/v3.5/invoke"))
+            .bearer_auth(key.repeat(40))
+            .json(&payload)
+            .send()
+    };
+    assert_eq!(send("p")?.status(), 403);
+    assert_eq!(send("x")?.status(), 401);
+    for replay in [false, true] {
+        for (tenant, n) in [("b", 1), ("r", 0)] {
+            let reply = send(tenant)?.error_for_status()?.json::<Value>()?;
+            assert_eq!(reply["replayed"], replay);
+            assert_eq!(
+                reply["reply"]["output"]["facts"].as_array().unwrap().len(),
+                n
+            )
+        }
+    }
+    Ok(())
+}

@@ -185,6 +185,18 @@ fn ontology_review_and_trace_enforcement() -> Result<()> {
 
 // Minimal local Responses API fixture. No provider keys or network services are used.
 fn server(responses: Vec<String>) -> Result<(String, thread::JoinHandle<Vec<Value>>)> {
+    raw_server(
+        responses
+            .into_iter()
+            .map(|response| {
+                json!({
+                "output": [{"type":"message","content":[{"type":"output_text","text":response}]}]
+            }).to_string()
+            })
+            .collect(),
+    )
+}
+fn raw_server(responses: Vec<String>) -> Result<(String, thread::JoinHandle<Vec<Value>>)> {
     let socket = TcpListener::bind("127.0.0.1:0")?;
     let url = format!("http://{}/v1", socket.local_addr()?);
     socket.set_nonblocking(true)?;
@@ -217,10 +229,7 @@ fn server(responses: Vec<String>) -> Result<(String, thread::JoinHandle<Vec<Valu
             let mut body = vec![0; len];
             r.read_exact(&mut body).unwrap();
             requests.push(serde_json::from_slice(&body).unwrap());
-            let data = json!({
-                "output": [{"type":"message","content":[{"type":"output_text","text":response}]}]
-            })
-            .to_string();
+            let data = response;
             write!(conn,"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{data}",data.len()).unwrap();
         }
         requests
@@ -306,5 +315,31 @@ fn vision_ocr_renders_png_and_records_provenance() -> Result<()> {
             .unwrap()
             .starts_with("data:image/png;base64,iVBOR")
     );
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires a loopback socket"]
+fn reranker_preserves_citations_and_rejects_unknown_ids() -> Result<()> {
+    let (dir, s) = workspace();
+    s.ingest_import_payload(Path::new("test.json"), &claw())?;
+    let (url, handle) = raw_server(vec![
+        json!({"results":[{"index":0,"relevance_score":0.99}]}).to_string(),
+        json!({"results":[{"index":4,"relevance_score":0.99}]}).to_string(),
+    ])?;
+    let run = || {
+        cli(dir.path())
+            .env("LLM_KG_RERANK_URL", &url)
+            .env("LLM_KG_RERANK_MODEL", "test")
+            .args(["search", "appeal", "--mode", "global"])
+            .output()
+    };
+    let result = run()?;
+    let hits: Vec<QueryHit> = serde_json::from_slice(&result.stdout)?;
+    assert_eq!(hits[0].evidence_ids, ["ev_demo"]);
+    assert_eq!(hits[0].score, 0.99);
+    assert!(!run()?.status.success());
+    let requests = handle.join().unwrap();
+    assert_eq!(requests[0]["documents"][0], hits[0].text);
     Ok(())
 }

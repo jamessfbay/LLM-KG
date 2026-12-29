@@ -1,0 +1,41 @@
+<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'">
+<title>LLM-KG · Evidence atlas</title>
+<style>
+*{box-sizing:border-box}body{margin:auto;padding:4vw;max-width:1440px;font:16px/1.5 system-ui;color:#15373c;background:#f6f6f0}
+header{display:flex;align-items:center;flex-wrap:wrap;gap:12px}h1{margin:0 auto 0 0;font:normal 2.4rem Georgia}
+input,select{padding:12px;max-width:100%;font:inherit;border:1px solid #b5c9c3;background:white;border-radius:8px}select{width:260px}
+main{display:grid;grid-template-columns:3fr 2fr;gap:24px}svg{width:100%;background:#12373b;border-radius:16px}
+line{stroke:#679693;stroke-width:1.5}text{font:12px system-ui;fill:white}circle{fill:#efbb74;cursor:pointer}circle:focus,circle:hover{fill:white}
+article{border-top:1px solid #bccfc7;padding:14px 0;overflow-wrap:anywhere}aside{max-height:70vh;overflow:auto}
+small{display:block;color:#346966}button{border:0;background:#d6ede6;padding:8px;cursor:pointer}
+@media(max-width:760px){main{display:block}aside{max-height:none}}
+</style>
+<header><h1>Evidence atlas</h1><input id="q" type="search" placeholder="Filter claims" aria-label="Filter claims"><select id="g" aria-label="Community"></select></header>
+<p id="stats"></p><main><svg viewBox="0 0 650 650" aria-label="Community links"></svg><aside></aside></main>
+<script>
+const data=__DATA__, $=s=>document.querySelector(s), svg=$('svg'),g=$('#g'),q=$('#q'),panel=$('aside');
+data.forEach((d,i)=>g.add(new Option((i+1)+' · '+d.label,i)));
+function draw(node){
+ const links=(data[g.value]?.links||[]).filter(e=>(!node||[e.source,e.target].includes(node))&&Object.values(e).join(' ').toLowerCase().includes(q.value.toLowerCase()));
+ const sample=links.slice(0,20),names=[...new Set(sample.flatMap(e=>[e.source,e.target]))];
+ $('#stats').textContent='Communities '+data.length+' · Matches '+links.length+' · Plotted '+sample.length+'. Select a node to filter.';
+ svg.replaceChildren();panel.replaceChildren();
+ function element(tag,attrs){const t=document.createElementNS(svg.namespaceURI,tag);Object.entries(attrs).forEach(([k,v])=>t.setAttribute(k,v));svg.append(t);return t}
+ const degree=new Map(names.map(n=>[n,sample.filter(e=>e.source===n||e.target===n).length]));
+ names.sort((a,b)=>degree.get(b)-degree.get(a));
+ const points=new Map(names.map((n,i)=>{
+  if(names.length>2 && i===0)return [n,[325,325]];
+  const a=2*Math.PI*i/(names.length>2?names.length-1:names.length);
+  return [n,[325+222*Math.cos(a),325+222*Math.sin(a)]]
+ }));
+ sample.forEach(e=>{const [x1,y1]=points.get(e.source),[x2,y2]=points.get(e.target);element('line',{x1,y1,x2,y2})});
+ for(const [n,[x,y]] of points){
+ const c=element('circle',{cx:x,cy:y,r:Math.min(18,6+degree.get(n)*2),tabindex:0,role:'button','aria-label':n});c.onclick=()=>draw(n);c.onkeydown=e=>{if(e.key==='Enter')draw(n)};
+ element('text',{x,y:y-25,'text-anchor':'middle'}).textContent=n.length>19?n.slice(0,17)+'…':n}
+ if(node){const b=document.createElement('button');b.textContent='Clear node filter';b.onclick=()=>draw();panel.append(b)}
+ for(const e of links){const a=document.createElement('article'),h=document.createElement('strong'),s=document.createElement('small');
+ h.textContent=e.source+' → '+e.predicate+' → '+e.target;s.textContent=e.claim+' · '+e.evidence.join(', ');a.append(h,document.createElement('br'),e.text,s);panel.append(a)}
+}
+g.onchange=q.oninput=()=>draw();draw()
+</script></html>

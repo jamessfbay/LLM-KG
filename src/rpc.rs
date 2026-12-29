@@ -1,12 +1,13 @@
 //! NOX Runtime 3.5. The only operation available over HTTP is context lookup.
 use super::*;
+use access::{Grant, Role};
 use axum::{
     Json, Router,
     extract::{Request, State},
     http::{Method, StatusCode},
     response::{IntoResponse, Response},
 };
-use subtle::ConstantTimeEq;
+use std::sync::Arc;
 
 pub const SCHEMA_HASH: &str = "8763bd987a97f020f05a220167c21052c23aae47677862a91778aedb2773f242";
 const MAX_BYTES: usize = 8_000_000;
@@ -68,7 +69,7 @@ pub fn invoke(r: RpcRequest, workspace: &Path) -> Result<Value, Problem> {
 fn invoke_inner(
     r: RpcRequest,
     workspace: &Path,
-    receipts: Option<&ledger::Receipts>,
+    service: Option<&Service>,
 ) -> Result<Value, Problem> {
     static LIVE: LazyLock<retrieval::LiveIndex> = LazyLock::new(Default::default);
     let c = r.command;
@@ -140,8 +141,8 @@ fn invoke_inner(
         )
     })?;
     let local;
-    let receipts = if let Some(db) = receipts {
-        db
+    let receipts = if let Some(s) = service {
+        &s.receipts
     } else {
         local = ledger::Receipts::new(workspace).map_err(|_| INVALID)?;
         &local
@@ -170,7 +171,8 @@ fn invoke_inner(
             .as_str()
             .map(str::to_string)
             .unwrap_or_else(|| objective.to_string());
-        json!(LIVE.context(&q, workspace, 5).map_err(|_| INVALID)?)
+        let live = service.map(|s| &s.live).unwrap_or(&LIVE);
+        json!(live.context(&q, workspace, 5).map_err(|_| INVALID)?)
     };
     let response = json!({
         "protocol_version": "3.5",
@@ -198,21 +200,25 @@ fn invoke_inner(
     Ok(response)
 }
 
-#[derive(Clone)]
 struct Service {
-    workspace: PathBuf,
-    auth: String,
-    receipts: std::sync::Arc<ledger::Receipts>,
+    grant: Grant,
+    receipts: ledger::Receipts,
+    live: retrieval::LiveIndex,
 }
-async fn handle(State(s): State<Service>, request: Request) -> Result<Json<Value>, Problem> {
+async fn handle(
+    State(services): State<Arc<Vec<Arc<Service>>>>,
+    request: Request,
+) -> Result<Json<Value>, Problem> {
     let header = request
         .headers()
         .get("authorization")
         .map(|h| h.as_bytes())
         .unwrap_or_default();
-    if !bool::from(header.ct_eq(s.auth.as_bytes())) {
-        return Err(Problem(401, "unauthorized", "valid bearer token required"));
-    }
+    let s = services
+        .iter()
+        .find(|s| s.grant.matches(header))
+        .cloned()
+        .ok_or(Problem(401, "unauthorized", "valid bearer token required"))?;
     match (request.method(), request.uri().path()) {
         (&Method::GET, "/healthz") => Ok(Json(json!({
             "status": "ready",
@@ -222,6 +228,9 @@ async fn handle(State(s): State<Service>, request: Request) -> Result<Json<Value
             "supported_protocol_versions": ["3.5"]
         }))),
         (&Method::POST, "/v3.5/invoke") => {
+            if s.grant.role == Role::Health {
+                return Err(Problem(403, "forbidden", "context access required"));
+            }
             let length = request
                 .headers()
                 .get("content-length")
@@ -235,7 +244,7 @@ async fn handle(State(s): State<Service>, request: Request) -> Result<Json<Value
                 .map_err(|_| SIZE)?;
             let data = serde_json::from_slice(&bytes).map_err(|_| INVALID)?;
             tokio::task::spawn_blocking(move || {
-                invoke_inner(data, &s.workspace, Some(&s.receipts)).map(Json)
+                invoke_inner(data, &s.grant.root, Some(&s)).map(Json)
             })
             .await
             .map_err(|_| INVALID)?
@@ -246,17 +255,20 @@ async fn handle(State(s): State<Service>, request: Request) -> Result<Json<Value
 
 pub async fn serve(host: &str, port: u16, workspace: PathBuf, token: &str) -> Result<()> {
     ensure!(host == "127.0.0.1", "engine RPC must bind to 127.0.0.1");
-    ensure!(
-        token.chars().count() >= 32,
-        "NOX_ENGINE_RPC_TOKEN must contain at least 32 characters"
-    );
+
     let listener = tokio::net::TcpListener::bind((host, port)).await?;
     let workspace = settings::expand(workspace);
-    let app = Router::new().fallback(handle).with_state(Service {
-        receipts: std::sync::Arc::new(ledger::Receipts::new(&workspace)?),
-        workspace,
-        auth: format!("Bearer {token}"),
-    });
+    let mut services = Vec::new();
+    for grant in access::grants(workspace, token)? {
+        services.push(Arc::new(Service {
+            receipts: ledger::Receipts::new(&grant.root)?,
+            grant,
+            live: Default::default(),
+        }));
+    }
+    let app = Router::new()
+        .fallback(handle)
+        .with_state(Arc::new(services));
     axum::serve(listener, app)
         .with_graceful_shutdown(async {
             let _ = tokio::signal::ctrl_c().await;
