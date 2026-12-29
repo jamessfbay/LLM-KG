@@ -58,7 +58,7 @@ impl OpenAi {
     pub(crate) fn ocr(&self, bytes: &[u8], page: u32) -> Result<String> {
         let image = base64::engine::general_purpose::STANDARD.encode(bytes);
         let prompt = format!(
-            "Extract all visible text from this planning PDF page. Preserve useful labels, addresses, APNs, zoning references, sheet titles, dimensions, and notes. Return plain text only. Do not infer text that is not visible.\n\nPDF page number: {page}"
+            "Extract all visible text from this planning PDF page. Preserve useful labels, addresses, APNs, zoning references, sheet titles, dimensions, and notes. Return one JSON object with text (exact transcription) and regions (array of text, bbox [left,top,right,bottom] on a 0..1000 grid from top left, and optional 1-based row and column for cells). Each region text must occur in text. Do not infer invisible content.\n\nPDF page number: {page}"
         );
         self.complete(json!({
             "model": self.settings.ocr_model,
@@ -233,6 +233,13 @@ impl Settings {
     pub fn embed_texts(&self, texts: &[&str]) -> Result<Vec<Vec<f64>>> {
         if texts.is_empty() {
             return Ok(vec![]);
+        }
+        if texts.len() > 64 {
+            let mut out = Vec::with_capacity(texts.len());
+            for batch in texts.chunks(64) {
+                out.extend(self.embed_texts(batch)?);
+            }
+            return Ok(out);
         }
         let dim = self.embedding_dimensions;
         ensure!(dim > 0, "Embedding dimensions must be positive");

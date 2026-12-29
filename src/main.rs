@@ -42,6 +42,12 @@ struct Export {
 
 #[derive(Subcommand)]
 enum Command {
+    /// Find matching claims and other values across verified document sources.
+    Corroborate { claim_id: String },
+    /// Export traces, audit events and receipts to a new directory.
+    ExportHistory { destination: PathBuf },
+    /// Build or refresh the local search index.
+    Index,
     /// Import TXT, Markdown, DOCX, PDF or CLAW JSON.
     Ingest { path: PathBuf },
     /// Search and record an evidence-linked answer.
@@ -97,7 +103,7 @@ enum Command {
     ApplyPlan { plan_json: PathBuf },
     /// Migrate or inspect PostgreSQL and pgvector.
     Db {
-        #[arg(value_parser=["init","migrate","status"])]
+        #[arg(value_parser=["init","migrate","status","backfill"])]
         db_command: String,
     },
 }
@@ -222,6 +228,9 @@ impl Command {
             Self::Lint => "lint",
             Self::Stats => "stats",
             Self::Db { .. } => "db",
+            Self::Corroborate { .. } => "corroborate",
+            Self::ExportHistory { .. } => "export-history",
+            Self::Index => "index",
             Self::ApplyPlan { .. } => "apply-plan",
             Self::CrossValidate { .. } => "cross-validate",
             Self::Propose { .. } => "propose",
@@ -250,6 +259,15 @@ fn run(cli: Cli) -> Result<u8> {
     }
     macro_rules! show{($v:expr,$body:block)=>{if cli.json{print_json(&$v)?}else $body}}
     match cli.command {
+        Command::Corroborate { claim_id } => print_json(&s.corroborate(&claim_id)?)?,
+        Command::ExportHistory { destination } => {
+            s.store().export_history(&destination)?;
+            print_json(&json!({"exported":destination}))?;
+        }
+        Command::Index => {
+            s.store().refresh_index()?;
+            print_json(&json!({"indexed":true}))?;
+        }
         Command::Ingest { path } => {
             let r = s.ingest_source(&path)?;
             show!(r, {
@@ -304,13 +322,16 @@ fn run(cli: Cli) -> Result<u8> {
                 println!("LLM_KG_DATABASE_URL or [database].url is required for db commands.");
                 return Ok(2);
             };
-            if db_command == "status" {
+            if db_command == "backfill" {
+                print_json(&json!({"embedded":db.backfill(&s)?}))?;
+            } else if db_command == "status" {
                 let r = db.status()?;
                 show!(r, {
                     for (key, label) in [
                         ("database", "Database"),
                         ("user", "User"),
                         ("migrated", "Migrated"),
+                        ("pgvector", "pgvector"),
                         ("documents", "Documents"),
                         ("embeddings", "Embeddings"),
                         ("audit_events", "Audit events"),

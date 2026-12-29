@@ -1,8 +1,12 @@
 //! Local evidence-governed knowledge graph and NOX context provider.
+mod chunks;
 mod database;
 mod extraction;
 mod governance;
+mod index;
 mod ingest;
+mod layout;
+mod ledger;
 pub mod models;
 mod ontology;
 pub use ontology::OntologyIssue;
@@ -88,10 +92,32 @@ fn round4(x: f64) -> f64 {
 }
 
 fn tokens(s: &str) -> Vec<String> {
-    static WORD: LazyLock<Regex> = LazyLock::new(|| Regex::new("[a-z0-9_]+").unwrap());
-    WORD.find_iter(&s.to_lowercase())
-        .map(|m| m.as_str().into())
-        .collect()
+    segment(s, false)
+}
+fn index_tokens(s: &str) -> Vec<String> {
+    segment(s, true)
+}
+fn segment(s: &str, unigrams: bool) -> Vec<String> {
+    static WORD: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"[a-z0-9]+(?:_[a-z0-9]+)*|[\p{Han}]+").unwrap());
+    let mut out = vec![];
+    for term in WORD.find_iter(&s.to_lowercase()) {
+        let t = term.as_str();
+        if t.is_ascii() {
+            out.push(t.to_owned());
+        } else {
+            let chars: Vec<_> = t.chars().collect();
+            if chars.len() == 1 {
+                out.push(t.to_string())
+            } else {
+                if unigrams {
+                    out.extend(chars.iter().map(char::to_string));
+                }
+                out.extend(chars.windows(2).map(|pair| pair.iter().collect::<String>()));
+            }
+        }
+    }
+    out
 }
 
 impl Settings {

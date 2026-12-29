@@ -62,7 +62,7 @@ impl Store {
     pub fn load<T: Record>(&self) -> Result<Vec<T>> {
         let path = self.0.join("graph_store").join(T::FILE);
         if !path.try_exists()? {
-            return Ok(vec![]);
+            return ledger::merge(self, vec![]);
         }
         let mut items = vec![];
         for (i, line) in BufReader::new(File::open(&path)?).lines().enumerate() {
@@ -73,7 +73,7 @@ impl Store {
                 })?)
             }
         }
-        Ok(items)
+        ledger::merge(self, items)
     }
 
     pub fn by_id<T: Record>(&self) -> Result<IndexMap<String, T>> {
@@ -85,6 +85,14 @@ impl Store {
     }
 
     pub fn upsert<T: Record>(&self, items: &[T]) -> Result<()> {
+        if ledger::logged::<T>() {
+            return ledger::append(self, items);
+        }
+        let _guard = index::write_lock(&self.0)?;
+        self.upsert_locked(items)
+    }
+    pub(crate) fn upsert_locked<T: Record>(&self, items: &[T]) -> Result<()> {
+        let stamp = index::before::<T>(self)?;
         let path = self.0.join("graph_store").join(T::FILE);
         if items.is_empty() && path.try_exists()? {
             return Ok(());
@@ -100,12 +108,24 @@ impl Store {
             serde_json::to_writer(&mut buf, v)?;
             buf.push(b'\n')
         }
-        atomic(&path, &buf)
+        atomic(&path, &buf)?;
+        if let Err(e) = index::delta(self, items, &stamp) {
+            eprintln!("Index refresh deferred: {e}");
+        }
+        Ok(())
     }
 
     pub fn counts(&self) -> Result<BTreeMap<String, usize>> {
         let mut counts = BTreeMap::new();
         for name in FILES {
+            if *name == ReasoningTrace::FILE {
+                counts.insert(name.to_string(), self.load::<ReasoningTrace>()?.len());
+                continue;
+            }
+            if *name == AuditEvent::FILE {
+                counts.insert(name.to_string(), self.load::<AuditEvent>()?.len());
+                continue;
+            }
             let path = self.0.join("graph_store").join(name);
             let mut count = 0;
             if path.try_exists()? {
@@ -228,6 +248,9 @@ impl Settings {
             && !T::TABLE.is_empty()
             && let Some(v) = db.get::<T>(id)?
         {
+            return Ok(Some(v));
+        }
+        if let Some(v) = ledger::get::<T>(&self.store(), id)? {
             return Ok(Some(v));
         }
         Ok(self.store().load::<T>()?.into_iter().find(|v| v.id() == id))

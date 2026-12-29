@@ -35,6 +35,46 @@ fn postgres_end_to_end() -> Result<()> {
     assert!(s.verify_object("relation", &r.relations[0].id)?.valid);
     let basic = s.query_knowledge("Project Alpha", 3, "basic", false)?;
     assert!(basic.hits.iter().any(|h| h.kind == "text_unit"));
+    for mode in ["basic", "local"] {
+        let result = s.query_knowledge("appeal", 5, mode, false)?;
+        assert!(
+            result
+                .hits
+                .iter()
+                .any(|h| h.id == "claim_demo" || h.id == "ev_demo")
+        );
+        assert!(result.evidence.iter().any(|e| e.id == "ev_demo"));
+    }
+    let mut conn = db.connect()?;
+    // The fixture fits in a handful of pages. Check path eligibility independently of small-table cost estimates.
+    let mut probe = conn.transaction()?;
+    probe.batch_execute(
+        "SET LOCAL enable_seqscan=off;SET LOCAL enable_bitmapscan=off;SET LOCAL enable_sort=off;",
+    )?;
+    let plan: serde_json::Value = probe
+        .query_one(
+            "EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON)
+         WITH nearest AS MATERIALIZED (
+           SELECT record_id,embedding <=> $1::text::vector AS distance
+           FROM embeddings WHERE record_type=ANY($2) AND ($4::text IS NULL OR model=$4)
+           ORDER BY embedding <=> $1::text::vector LIMIT $3)
+         SELECT * FROM nearest WHERE distance<1",
+            &[
+                &serde_json::to_string(&s.embed_texts(&["appeal"])?[0])?,
+                &vec!["claim", "evidence", "entity"],
+                &32_i64,
+                &s.embedding_model,
+            ],
+        )?
+        .get(0);
+    assert!(plan.to_string().contains("idx_embeddings_hnsw"));
+    probe.rollback()?;
+    conn.execute(
+        "DELETE FROM embeddings WHERE record_type='claim' AND record_id='claim_demo'",
+        &[],
+    )?;
+    assert!(db.backfill(&s)? >= 1);
+    assert_eq!(db.backfill(&s)?, 0);
     let cmd = json!({
         "run_id": "run",
         "decision_id": "dec",

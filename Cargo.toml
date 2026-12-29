@@ -34,3 +34,6 @@ zip = {version = "0.6", default-features = false, features = ["deflate"]}
 hayro = "0.10"
 pdf-extract = "0.12"
 ctrlc = "3"
+
+arc-swap = "1.9"
+rusqlite = { version = "0.41", features = ["bundled"] }

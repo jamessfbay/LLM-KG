@@ -216,3 +216,59 @@ impl Settings {
         Ok(stats)
     }
 }
+
+impl Settings {
+    /// Compare exact claims across documents. Surface alternative object values
+    /// for review without changing any acceptance state.
+    pub fn corroborate(&self, id: &str) -> Result<Value> {
+        let _guard = index::read_lock(&self.workspace)?;
+        let store = self.store();
+        let claims = store.by_id::<Claim>()?;
+        let subject = claims.get(id).context("Unknown claim")?;
+        let docs = store.by_id::<Document>()?;
+        let evidence = store.by_id::<Evidence>()?;
+        let now = Utc::now();
+        let norm = |s: &str| normalize(s).to_lowercase();
+        let triple = |c: &Claim| -> Option<(String, String, String)> {
+            let s = norm(c.subject.as_deref()?);
+            let p = norm(c.predicate.as_deref()?);
+            let o = norm(c.object.as_deref()?);
+            (!s.is_empty() && !p.is_empty() && !o.is_empty()).then_some((s, p, o))
+        };
+        let key = triple(subject);
+        let target = norm(&subject.text);
+        let mut hashes = BTreeSet::new();
+        let mut paths = BTreeSet::new();
+        let mut matches = vec![];
+        let mut alternatives = vec![];
+        for c in claims.values().filter(|c| retrieval::active(c, now)) {
+            let same = match (&key, triple(c)) {
+                (Some((s, p, o)), Some((cs, cp, co))) if *s == cs && *p == cp => *o == co,
+                _ if norm(&c.text) == target => true,
+                _ => continue,
+            };
+            for eid in &c.evidence_ids {
+                let Some(e) = evidence.get(eid) else { continue };
+                let Some(d) = docs.get(&e.source_id) else {
+                    continue;
+                };
+                if !c.source_ids.contains(&e.source_id) || !retrieval::bound(e, d) {
+                    continue;
+                }
+                let row = json!({"claim":c.id,"source":d.id,"hash":d.hash,"evidence":e.id,"page":e.page_number,"object":c.object});
+                if same {
+                    hashes.insert(&d.hash);
+                    paths.insert(&d.source_path);
+                    matches.push(row)
+                } else {
+                    alternatives.push(row)
+                }
+            }
+        }
+        Ok(
+            json!({"claim_id":id,"matching_evidence":matches,"distinct_hashes":hashes.len(),
+            "distinct_paths":paths.len(),"multiple_sources":hashes.len()>1 && paths.len()>1,
+            "other_values_for_review":alternatives}),
+        )
+    }
+}

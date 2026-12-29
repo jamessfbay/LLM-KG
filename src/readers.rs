@@ -58,6 +58,8 @@ fn docx(bytes: &[u8]) -> Result<String> {
     let mut s = String::new();
     let mut text = false;
     let mut tables = 0;
+    let mut cells = vec![];
+    let mut cell = vec![];
     loop {
         match r.read_event()? {
             Event::Start(el) => match el.local_name().as_ref() {
@@ -79,6 +81,15 @@ fn docx(bytes: &[u8]) -> Result<String> {
             Event::End(el) => match el.local_name().as_ref() {
                 b"tbl" => tables -= 1,
                 b"t" => text = false,
+                b"p" if tables > 0 => cell.push(std::mem::take(&mut s)),
+                b"tc" if tables > 0 => {
+                    cells.push(cell.join(" "));
+                    cell.clear();
+                }
+                b"tr" if tables > 0 => {
+                    paragraphs.push(cells.join("\t"));
+                    cells.clear();
+                }
                 b"p" if tables == 0 && !s.trim().is_empty() => {
                     paragraphs.push(std::mem::take(&mut s))
                 }
@@ -203,6 +214,7 @@ fn pdf(bytes: Vec<u8>, s: &Settings) -> Result<(String, Value)> {
     let duration = Duration::try_from_secs_f64(timeout)?;
     let mut warnings = vec![];
     let mut pages = vec![];
+    let mut regions = vec![];
     let mut texts = vec![];
     let mut coverage = json!({
         "total_pages": count,
@@ -241,7 +253,11 @@ fn pdf(bytes: Vec<u8>, s: &Settings) -> Result<(String, Value)> {
                 ("failed_placeholder", format!("[{msg}]"), Some(msg))
             }
         };
-        if error.is_some() && s.ocr_provider != "none" {
+        if (error.is_some()
+            || text.trim().is_empty()
+            || std::env::var("LLM_KG_OCR_LAYOUT").as_deref() == Ok("1"))
+            && s.ocr_provider != "none"
+        {
             if s.ocr_provider != "openai" {
                 warnings.push(format!("Unsupported OCR provider: {}", s.ocr_provider))
             } else if std::env::var("OPENAI_API_KEY")
@@ -253,8 +269,12 @@ fn pdf(bytes: Vec<u8>, s: &Settings) -> Result<(String, Value)> {
                 skipped += 1
             } else {
                 attempts += 1;
-                match render(&bytes, n).and_then(|image| OpenAi::new(s.clone())?.ocr(&image, n)) {
-                    Ok(t) if !t.trim().is_empty() => {
+                match render(&bytes, n)
+                    .and_then(|image| OpenAi::new(s.clone())?.ocr(&image, n))
+                    .and_then(|raw| layout::ocr_page(&raw, n))
+                {
+                    Ok((t, boxes)) if !t.trim().is_empty() => {
+                        regions.extend(boxes);
                         mode = "ocr_text";
                         text = t.trim().into()
                     }
@@ -301,7 +321,7 @@ fn pdf(bytes: Vec<u8>, s: &Settings) -> Result<(String, Value)> {
         texts.join("\n\n"),
         json!({
             "pdf_page_coverage": coverage,
-            "pdf_page_status": pages,
+            "pdf_page_status": pages, "ocr_regions":regions,
             "warnings": warnings
         }),
     ))

@@ -1,22 +1,14 @@
 use super::*;
 
+use arc_swap::ArcSwapOption;
+use index::Search;
+use std::borrow::Cow;
+use std::sync::{Arc, Mutex};
 fn terms(text: &str) -> HashSet<String> {
-    static TERM: LazyLock<Regex> =
-        LazyLock::new(|| Regex::new(r"[a-z0-9]{3,}|[\u{3400}-\u{9fff}]+").unwrap());
-    let mut terms = HashSet::new();
-    for m in TERM.find_iter(&text.to_lowercase()) {
-        let word = m.as_str();
-        if word.is_ascii() {
-            terms.insert(word.into());
-        } else {
-            let chars: Vec<_> = word.chars().collect();
-            terms.extend(chars.windows(2).map(|pair| pair.iter().collect::<String>()))
-        }
-    }
-    terms
+    tokens(text).into_iter().collect()
 }
 
-fn accepted(g: &GovernanceFields) -> bool {
+pub(crate) fn accepted(g: &GovernanceFields) -> bool {
     matches!(g.review_state.as_str(), "approved" | "auto_accepted")
 }
 
@@ -26,32 +18,169 @@ pub fn build_context_bundle(
     workspace: &Path,
     top_k: usize,
 ) -> Result<ContextBundle> {
-    let store = Store(workspace.into());
-    let docs = store.by_id::<Document>()?;
-    let evidence = store.by_id::<Evidence>()?;
-    let captured_at = Utc::now();
     let query = terms(question);
-    let mut ranked = vec![];
-    for c in store.load::<Claim>()? {
-        let text = format!(
-            "{} {} {} {}",
-            c.text,
-            c.subject.as_deref().unwrap_or(""),
-            c.predicate.as_deref().unwrap_or(""),
-            c.object.as_deref().unwrap_or("")
-        );
-        let score = query.intersection(&terms(&text)).count();
-        if score > 0 || query.is_empty() {
-            ranked.push((score, c))
-        }
+    if query.is_empty() || top_k == 0 {
+        return bundle(question, top_k, std::iter::empty(), |_| Ok(None));
     }
-    ranked.sort_by(|(a, c), (b, d)| b.cmp(a).then(c.id.cmp(&d.id)));
+    let index = Search::new(&Store(workspace.into()), false)?;
+    let ranked = index.ranked(&query)?;
+    bundle(
+        question,
+        top_k,
+        ranked
+            .into_iter()
+            .map(|id| index.get("claim", &id)?.context("Missing indexed claim")),
+        |id| {
+            if let Some(e) = index.get::<Evidence>("evidence", id)?
+                && let Some(d) = index.get::<Document>("document", &e.source_id)?
+            {
+                return Ok(Some((e, Cow::Owned(d))));
+            }
+            Ok(None)
+        },
+    )
+}
+
+// RPC snapshots contain records and posting lists only. Clock-dependent
+// governance checks always run on the request path.
+struct Snapshot {
+    workspace: PathBuf,
+    generation: [String; 3],
+    claims: Arc<ClaimIndex>,
+    docs: Arc<IndexMap<String, Document>>,
+    evidence: Arc<IndexMap<String, Evidence>>,
+}
+struct ClaimIndex {
+    rows: Vec<Claim>,
+    postings: HashMap<String, Vec<usize>>,
+}
+impl ClaimIndex {
+    fn load(store: &Store) -> Result<Self> {
+        let rows = store.load::<Claim>()?;
+        let mut postings = HashMap::<String, Vec<usize>>::new();
+        for (i, c) in rows.iter().enumerate() {
+            let mut keys: HashSet<_> = index_tokens(&c.text).into_iter().collect();
+            for field in [&c.subject, &c.predicate, &c.object].into_iter().flatten() {
+                keys.extend(index_tokens(field));
+            }
+            for key in keys {
+                postings.entry(key).or_default().push(i);
+            }
+        }
+        Ok(Self { rows, postings })
+    }
+}
+#[derive(Default)]
+pub(crate) struct LiveIndex {
+    snapshot: ArcSwapOption<Snapshot>,
+    loading: Mutex<()>,
+}
+impl LiveIndex {
+    pub fn context(&self, question: &str, root: &Path, k: usize) -> Result<ContextBundle> {
+        let _read = index::read_lock(root)?;
+        let generation = index::generation(root)?;
+        let current = || {
+            self.snapshot
+                .load_full()
+                .filter(|s| s.workspace == root && s.generation == generation)
+        };
+        let snap = if let Some(s) = current() {
+            s
+        } else {
+            let _load = self
+                .loading
+                .lock()
+                .map_err(|_| anyhow::anyhow!("Index refresh failed"))?;
+            if let Some(s) = current() {
+                s
+            } else {
+                let store = Store(root.into());
+                let previous = self.snapshot.load_full().filter(|s| s.workspace == root);
+                let unchanged = |i: usize| {
+                    previous
+                        .as_ref()
+                        .filter(|s| s.generation[i] == generation[i])
+                };
+                let claims = match unchanged(0) {
+                    Some(s) => s.claims.clone(),
+                    None => Arc::new(ClaimIndex::load(&store)?),
+                };
+                let evidence = match unchanged(1) {
+                    Some(s) => s.evidence.clone(),
+                    None => Arc::new(store.by_id()?),
+                };
+                let docs = match unchanged(2) {
+                    Some(s) => s.docs.clone(),
+                    None => Arc::new(store.by_id()?),
+                };
+                let s = Arc::new(Snapshot {
+                    workspace: root.into(),
+                    generation,
+                    claims,
+                    evidence,
+                    docs,
+                });
+                ensure!(
+                    index::generation(root)? == s.generation,
+                    "Sources changed during refresh"
+                );
+                self.snapshot.store(Some(s.clone()));
+                s
+            }
+        };
+        let mut count = HashMap::<usize, usize>::new();
+        for w in terms(question) {
+            for &i in snap.claims.postings.get(&w).into_iter().flatten() {
+                *count.entry(i).or_default() += 1;
+            }
+        }
+        let mut ranked: Vec<_> = count.into_iter().collect();
+        ranked.sort_unstable_by(|a, b| {
+            b.1.cmp(&a.1)
+                .then_with(|| snap.claims.rows[a.0].id.cmp(&snap.claims.rows[b.0].id))
+        });
+        bundle(
+            question,
+            k,
+            ranked
+                .into_iter()
+                .map(|(i, _)| Ok(snap.claims.rows[i].clone())),
+            |id| {
+                Ok(snap.evidence.get(id).and_then(|e| {
+                    snap.docs
+                        .get(&e.source_id)
+                        .map(|d| (e.clone(), Cow::Borrowed(d)))
+                }))
+            },
+        )
+    }
+}
+
+fn bundle<'a>(
+    question: &str,
+    top_k: usize,
+    ranked: impl Iterator<Item = Result<Claim>>,
+    mut pair: impl FnMut(&str) -> Result<Option<(Evidence, Cow<'a, Document>)>>,
+) -> Result<ContextBundle> {
+    let captured_at = Utc::now();
     let mut facts = vec![];
     let mut unknowns = vec![];
-    for (_, c) in ranked {
+    for item in ranked {
         if facts.len() >= top_k {
             break;
         }
+        let c = item?;
+        let mut valid = || -> Result<Option<(Evidence, Cow<'a, Document>)>> {
+            for id in &c.evidence_ids {
+                if let Some((e, d)) = pair(id)?
+                    && c.source_ids.contains(&e.source_id)
+                    && bound(&e, &d)
+                {
+                    return Ok(Some((e, d)));
+                }
+            }
+            Ok(None)
+        };
         let reason = if !accepted(&c.governance) || c.status != "active" {
             "is not an accepted active fact"
         } else if !c.conflicts_with.is_empty() {
@@ -60,18 +189,7 @@ pub fn build_context_bundle(
             || c.valid_to.is_some_and(|t| t <= captured_at)
         {
             "is outside its validity window"
-        } else if let Some((e, d)) = c.evidence_ids.iter().find_map(|id| {
-            let e = evidence.get(id)?;
-            let d = docs.get(&e.source_id)?;
-            (accepted(&e.governance)
-                && e.governance.version > 0
-                && c.source_ids.contains(&e.source_id)
-                && !d.hash.is_empty()
-                && e.source_content_hash.as_ref() == Some(&d.hash)
-                && !e.quote.trim().is_empty()
-                && e.matches_span(d))
-            .then_some((e, d))
-        }) {
+        } else if let Some((e, d)) = valid()? {
             let key = match (&c.subject, &c.predicate) {
                 (Some(a), Some(b)) if !a.is_empty() && !b.is_empty() => format!("{a}.{b}"),
                 _ => c.id.clone(),
@@ -99,9 +217,7 @@ pub fn build_context_bundle(
             "has no immutable exact-quote evidence"
         };
         let message = format!("Claim {} {reason}", c.id);
-        if !unknowns.contains(&message) {
-            unknowns.push(message)
-        }
+        unknowns.push(message);
     }
     if facts.is_empty() {
         unknowns
@@ -148,71 +264,6 @@ impl QueryHit {
             vec![e.id.clone()],
         )
     }
-}
-
-fn local(store: Store, q: &str, k: usize) -> Result<(Vec<QueryHit>, Vec<Evidence>)> {
-    let query = tokens(q);
-    if query.is_empty() {
-        return Ok((vec![], vec![]));
-    }
-    let mut hits = vec![];
-    for p in store.pages()? {
-        let mut hit = QueryHit::hit("wiki", &p.id, &p.content_md, 0., vec![]);
-        hit.title = Some(p.title);
-        hit.path = Some(p.path);
-        hits.push(hit)
-    }
-    hits.extend(store.load::<Claim>()?.iter().map(QueryHit::from_claim));
-    let evidence = store.by_id::<Evidence>()?;
-    hits.extend(evidence.values().map(QueryHit::from_evidence));
-    let mut freq = HashMap::new();
-    let mut stats = vec![];
-    for hit in &hits {
-        let words = tokens(&hit.text);
-        let mut counts = HashMap::new();
-        for t in &words {
-            if query.contains(t) {
-                *counts.entry(t.clone()).or_insert(0) += 1
-            }
-        }
-        for term in counts.keys() {
-            *freq.entry(term.clone()).or_insert(0) += 1
-        }
-        stats.push((words.len(), counts));
-    }
-    let n = hits.len() as f64;
-    for (hit, (len, counts)) in hits.iter_mut().zip(stats) {
-        let score = query
-            .iter()
-            .filter_map(|term| {
-                let count = *counts.get(term)? as f64;
-                Some(count * (((1. + n) / (1. + freq[term] as f64)).ln() + 1.))
-            })
-            .sum::<f64>()
-            / (len.max(1) as f64).sqrt();
-        hit.score = round4(score);
-        if score > 0. {
-            let lower = hit.text.to_lowercase();
-            let pos = query
-                .iter()
-                .filter_map(|t| lower.find(t))
-                .min()
-                .unwrap_or(0);
-            let start = lower[..pos].chars().count().saturating_sub(80);
-            hit.text = normalize(&hit.text.chars().skip(start).take(360).collect::<String>());
-        }
-    }
-    hits.retain(|h| h.score > 0.);
-    hits.sort_by(|a, b| b.score.total_cmp(&a.score));
-    hits.truncate(k);
-    let cited = hits
-        .iter()
-        .flat_map(|h| &h.evidence_ids)
-        .collect::<BTreeSet<_>>()
-        .into_iter()
-        .filter_map(|id| evidence.get(id).cloned())
-        .collect();
-    Ok((hits, cited))
 }
 
 fn scoped(
@@ -353,10 +404,18 @@ impl Settings {
         let limited = !claims.is_empty() || !ids.is_empty();
         let (hits, evidence) = if limited {
             scoped(self.store(), &claims, &ids, k)?
+        } else if k == 0 || tokens(q).is_empty() {
+            (vec![], vec![])
         } else if let Some(db) = self.database() {
-            db.search(q, &self.embed_texts(&[q])?[0], k, mode)?
+            db.search_model(
+                q,
+                &self.embed_texts(&[q])?[0],
+                k,
+                mode,
+                Some(&self.embedding_model),
+            )?
         } else {
-            local(self.store(), q, k)?
+            index::local(self.store(), q, k, mode)?
         };
         let mut result = QueryResult {
             question: q.into(),
@@ -434,4 +493,72 @@ impl Settings {
             "reusable": false
         }))
     }
+}
+
+pub(crate) fn active(c: &Claim, now: chrono::DateTime<Utc>) -> bool {
+    accepted(&c.governance)
+        && c.status == "active"
+        && c.conflicts_with.is_empty()
+        && c.valid_from.is_none_or(|v| v <= now)
+        && c.valid_to.is_none_or(|v| v > now)
+}
+pub(crate) fn bound(e: &Evidence, d: &Document) -> bool {
+    accepted(&e.governance)
+        && e.governance.version > 0
+        && !d.hash.is_empty()
+        && e.source_content_hash.as_ref() == Some(&d.hash)
+        && !e.quote.trim().is_empty()
+        && e.matches_span(d)
+}
+pub(crate) fn depth(q: &str) -> usize {
+    let lower = q.to_lowercase();
+    if [
+        "multi-hop",
+        "indirect",
+        "chain",
+        "间接",
+        "路径",
+        "多跳",
+        "链路",
+    ]
+    .iter()
+    .any(|s| lower.contains(s))
+    {
+        3
+    } else if [
+        "connect",
+        "relationship",
+        "depend",
+        "related",
+        "through",
+        "关联",
+        "关系",
+        "依赖",
+        "通过",
+    ]
+    .iter()
+    .any(|s| lower.contains(s))
+    {
+        2
+    } else {
+        1
+    }
+}
+pub(crate) fn fuse(lists: Vec<Vec<QueryHit>>, limit: usize) -> Vec<QueryHit> {
+    let mut map = IndexMap::new();
+    for list in lists {
+        let mut seen = HashSet::new();
+        for (i, mut h) in list.into_iter().enumerate() {
+            let key = (h.kind.clone(), h.id.clone());
+            if !seen.insert(key.clone()) {
+                continue;
+            }
+            h.score = 0.;
+            map.entry(key).or_insert(h).score += 1. / (61. + i as f64);
+        }
+    }
+    let mut hits: Vec<_> = map.into_values().collect();
+    hits.sort_by(|a, b| b.score.total_cmp(&a.score));
+    hits.truncate(limit);
+    hits
 }

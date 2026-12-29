@@ -15,19 +15,6 @@ impl Evidence {
                 .take(end - start)
                 .eq(self.quote.chars())
     }
-
-    fn bound_on_import(&self, doc: &Document) -> bool {
-        !self.quote.trim().is_empty()
-            && self
-                .source_content_hash
-                .as_ref()
-                .is_none_or(|h| h.is_empty() || h == &doc.hash)
-            && if self.quote_start.is_none() && self.quote_end.is_none() {
-                doc.content.contains(&self.quote)
-            } else {
-                self.matches_span(doc)
-            }
-    }
 }
 
 impl Settings {
@@ -47,10 +34,10 @@ impl Settings {
     }
 
     pub fn ingest_with(&self, path: &Path, llm: &dyn LanguageModel) -> Result<IngestResult> {
-        let document = readers::read_source(path, self)?;
+        let mut document = readers::read_source(path, self)?;
+        layout::annotate(&mut document);
         let text_units = readers::chunk_document(&document, 1800, 180)?;
-        let wiki_page = llm.generate_wiki_page(&document)?;
-        let mut k = llm.extract_knowledge(&document, &wiki_page)?;
+        let (wiki_page, mut k) = chunks::extract(&document, llm)?;
         let mut proposals = vec![];
         let previous: HashSet<_> = self
             .store()
@@ -103,24 +90,25 @@ impl Settings {
     fn persist(&self, r: &IngestResult, extra: &[Document], message: &str) -> Result<()> {
         let import = r.source_format.is_some();
         if let Some(db) = self.database() {
-            let embeddings = if import { vec![] } else { self.embeddings(r)? };
+            let embeddings = self.embeddings(r)?;
             db.upsert_ingest(r, extra, &embeddings)?;
         }
         let store = self.store();
+        let _write = index::write_lock(&store.0)?;
         store.publish(&r.wiki_pages, message)?;
         let mut docs = vec![r.document.clone()];
         docs.extend_from_slice(extra);
-        store.upsert(&docs)?;
-        store.upsert(&r.wiki_pages)?;
+        store.upsert_locked(&docs)?;
+        store.upsert_locked(&r.wiki_pages)?;
         if !import || !r.claims.is_empty() {
-            store.upsert(&r.claims)?
+            store.upsert_locked(&r.claims)?
         }
         if !import || !r.evidence.is_empty() {
-            store.upsert(&r.evidence)?
+            store.upsert_locked(&r.evidence)?
         }
-        if !import {
-            store.upsert(&r.entities)?;
-            store.upsert(&r.relations)?
+        if !import || !r.entities.is_empty() {
+            store.upsert_locked(&r.entities)?;
+            store.upsert_locked(&r.relations)?
         }
         Ok(())
     }
@@ -138,13 +126,18 @@ impl Settings {
             !request.contains(['/', '\\', '\0']),
             "Unsafe import request ID"
         );
-        let docs: Vec<Document> = from_value(p.get("documents").cloned().unwrap_or(json!([])))?;
+        let mut docs: Vec<Document> = from_value(p.get("documents").cloned().unwrap_or(json!([])))?;
+        for doc in &mut docs {
+            layout::annotate(doc);
+        }
         let mut claims = import_rows::<Claim>(p, "claims")?;
         let mut evidence = import_rows::<Evidence>(p, "evidence")?;
         let by_id: HashMap<_, _> = docs.iter().map(|d| (&d.id, d)).collect();
         let mut accepted = HashSet::new();
         for e in &mut evidence {
-            if let Some(d) = by_id.get(&e.source_id).filter(|d| e.bound_on_import(d)) {
+            if let Some(d) = by_id.get(&e.source_id)
+                && layout::bind(e, d)
+            {
                 e.source_content_hash = Some(d.hash.clone());
                 accepted.insert(e.id.clone());
             } else {
@@ -236,6 +229,7 @@ impl Settings {
             claims.len(),
             evidence.len()
         );
+        let (entities, relations) = self.import_graph(&claims, &evidence)?;
         let result = IngestResult {
             ingest_status: if claims.is_empty() || evidence.is_empty() {
                 "empty_import"
@@ -251,8 +245,8 @@ impl Settings {
             wiki_page,
             claims,
             evidence,
-            entities: vec![],
-            relations: vec![],
+            entities,
+            relations,
             proposals: vec![],
         };
         self.persist(&result, &docs, &message)?;
@@ -266,6 +260,58 @@ impl Settings {
         }))?;
         self.save(&audit)?;
         Ok(result)
+    }
+
+    // Only explicit triples can produce import edges. Each edge is scoped
+    // to its own claim so independent sources do not overwrite one another.
+    fn import_graph(
+        &self,
+        claims: &[Claim],
+        evidence: &[Evidence],
+    ) -> Result<(Vec<Entity>, Vec<Relation>)> {
+        let ev: HashMap<_, _> = evidence.iter().map(|e| (&e.id, e)).collect();
+        let mut entities = IndexMap::<String, Entity>::new();
+        let mut edges = vec![];
+        let schema = self.ontology();
+        let now = Utc::now();
+        for c in claims.iter().filter(|c| retrieval::active(c, now)) {
+            let (Some(s), Some(p), Some(o)) = (&c.subject, &c.predicate, &c.object) else {
+                continue;
+            };
+            if s.trim().is_empty() || o.trim().is_empty() || !schema.relation_predicates.contains(p)
+            {
+                continue;
+            }
+            let refs: Vec<_> = c
+                .evidence_ids
+                .iter()
+                .filter(|id| {
+                    ev.get(id).is_some_and(|e| {
+                        retrieval::accepted(&e.governance)
+                            && e.governance.version > 0
+                            && c.source_ids.contains(&e.source_id)
+                    })
+                })
+                .collect();
+            if refs.is_empty() {
+                continue;
+            }
+            let [a, b] =
+                [s, o].map(|name| stable_id("claw_entity", &normalize(name).to_lowercase()));
+            for (name, id) in [(s, &a), (o, &b)] {
+                if let Some(e) = entities.get_mut(id) {
+                    for source in &c.source_ids {
+                        if !e.source_ids.contains(source) {
+                            e.source_ids.push(source.clone());
+                        }
+                    }
+                } else {
+                    entities.insert(id.clone(),from_value(json!({"id":id,"name":name,"entity_type":"concept","source_ids":c.source_ids}))?);
+                }
+            }
+            edges.push(from_value(json!({"id":stable_id("claw_rel",&c.id),"subject_id":a,"object_id":b,"predicate":p,"claim_ids":[c.id],"evidence_ids":refs,"confidence":c.confidence,"valid_from":c.valid_from,"valid_to":c.valid_to}))?);
+        }
+        Ok((entities.into_values().collect(), edges))
     }
 
     pub fn ontology(&self) -> OntologySchema {

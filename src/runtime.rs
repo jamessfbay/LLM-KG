@@ -68,6 +68,7 @@ pub struct Operation {
     path: PathBuf,
     _lock: fs::File,
     receipt: Value,
+    receipts: ledger::Receipts,
     sequence: u64,
 }
 
@@ -96,8 +97,8 @@ impl Operation {
             "started_at": Utc::now(),
             "completed_at": null
         });
-        if path.try_exists()? {
-            let existing: Value = serde_json::from_slice(&fs::read(&path)?)?;
+        let receipts = ledger::Receipts::new(workspace)?;
+        if let Some(existing) = receipts.get(&path)? {
             ensure!(
                 existing["input_hash"] == command.input_hash,
                 "idempotency key was already used with a different input hash"
@@ -107,13 +108,14 @@ impl Operation {
             }
         }
         if receipt["status"] == "running" {
-            storage::atomic(&path, &serde_json::to_vec_pretty(&receipt)?)?
+            receipts.save(&path, &receipt)?
         }
         Ok(Self {
             command,
             path,
             _lock: lock,
             receipt,
+            receipts,
             sequence: 0,
         })
     }
@@ -122,7 +124,7 @@ impl Operation {
         self.receipt["status"] = json!(status);
         self.receipt["completed_at"] = json!(Utc::now());
         self.receipt["output"] = output;
-        storage::atomic(&self.path, &serde_json::to_vec_pretty(&self.receipt)?)
+        self.receipts.save(&self.path, &self.receipt)
     }
 
     pub fn replayed(&self) -> bool {

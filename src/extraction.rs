@@ -19,16 +19,17 @@ pub struct Mock;
 fn sentences(content: &str) -> Vec<String> {
     static MARKER: LazyLock<Regex> =
         LazyLock::new(|| Regex::new(r"\[Page\s+\d+\s+\|\s+[^\]]+\]").unwrap());
-    let normalized = normalize(&MARKER.replace_all(content, " "));
+    let normalized = MARKER.replace_all(content, "\n");
     let mut parts = vec![];
     let mut start = 0;
     for (i, c) in normalized.char_indices() {
         let end = i + c.len_utf8();
         if end == normalized.len()
-            || (".!?。！？".contains(c) && normalized[end..].starts_with(' '))
+            || "。！？\n".contains(c)
+            || (".!?".contains(c) && normalized[end..].starts_with(' '))
         {
             let s = normalized[start..end].trim();
-            if s.chars().count() > 12 {
+            if s.chars().count() > 12 || (!s.is_ascii() && s.chars().count() > 2) {
                 parts.push(s.to_owned())
             }
             start = end;
@@ -204,7 +205,7 @@ impl LanguageModel for Mock {
         for name in ns.into_iter().collect::<BTreeSet<_>>().into_iter().take(20) {
             add(&name, Some(format!("Entity extracted from {}.", d.title)))?;
         }
-        for s in sentences(&d.content).into_iter().take(8) {
+        for s in sentences(&d.content) {
             let marker = d
                 .content
                 .find(&s)

@@ -14,8 +14,8 @@ use std::{
 struct Options {
     /// Python interpreter with the dependencies of the previous version.
     #[arg(long)]
-    python: PathBuf,
-    /// The previous checkout's src/ directory.
+    python: Option<PathBuf>,
+    /// Previous Rust executable, or Python src/ directory when --python is set.
     #[arg(long)]
     baseline: PathBuf,
     /// Path to the release-mode Rust CLI.
@@ -87,10 +87,12 @@ impl Options {
             } else {
                 "-v"
             });
-        if python {
+        if python && self.python.is_none() {
+            cmd.arg(&self.baseline);
+        } else if let Some(interpreter) = self.python.as_ref().filter(|_| python) {
             cmd.env("PYTHONPATH", &self.baseline)
                 .env("PYTHONHASHSEED", "0")
-                .arg(&self.python)
+                .arg(interpreter)
                 .args(["-m", "llm_kg"]);
         } else {
             cmd.arg(&self.rust);
@@ -197,8 +199,12 @@ fn main() -> Result<()> {
         "Use an odd number of measured runs"
     );
     ensure!(
-        opt.baseline.join("llm_kg/__main__.py").is_file(),
-        "Expected the Python src directory"
+        if opt.python.is_some() {
+            opt.baseline.join("llm_kg/__main__.py").is_file()
+        } else {
+            opt.baseline.is_file()
+        },
+        "Expected a Rust executable or Python source directory"
     );
     let tmp = tempfile::tempdir()?;
     let root = tmp.path();
@@ -212,9 +218,14 @@ fn main() -> Result<()> {
     let dir = root.join("workspace");
     fs::create_dir(&dir)?;
     let ingest = ["ingest", bulk.to_str().context("Non-UTF8 path")?];
-    // Seed both readers from the same Python-produced files.
+    // Seed both readers from the same baseline files.
     opt.measure(true, &dir, &ingest)?;
-    println!("| CLI | Python ms | Rust ms | Speedup | Python MiB | Rust MiB | RSS saved |");
+    let label = if opt.python.is_some() {
+        "Python"
+    } else {
+        "Prior Rust"
+    };
+    println!("| CLI | {label} ms | Rust ms | Speedup | {label} MiB | Rust MiB | RSS saved |");
     println!("|---|---:|---:|---:|---:|---:|---:|");
     opt.compare(
         "Markdown ingest",

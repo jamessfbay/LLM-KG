@@ -63,6 +63,14 @@ const SIZE: Problem = Problem(
 );
 
 pub fn invoke(r: RpcRequest, workspace: &Path) -> Result<Value, Problem> {
+    invoke_inner(r, workspace, None)
+}
+fn invoke_inner(
+    r: RpcRequest,
+    workspace: &Path,
+    receipts: Option<&ledger::Receipts>,
+) -> Result<Value, Problem> {
+    static LIVE: LazyLock<retrieval::LiveIndex> = LazyLock::new(Default::default);
     let c = r.command;
     if r.protocol_version != "3.5" || c.protocol_version != "3.5" {
         return Err(INVALID);
@@ -131,10 +139,16 @@ pub fn invoke(r: RpcRequest, workspace: &Path) -> Result<Value, Problem> {
             "idempotent operation is already running",
         )
     })?;
-    let replayed = path.try_exists().map_err(|_| INVALID)?;
-    let output = if replayed {
-        let receipt: Value =
-            serde_json::from_slice(&fs::read(&path).map_err(|_| INVALID)?).map_err(|_| INVALID)?;
+    let local;
+    let receipts = if let Some(db) = receipts {
+        db
+    } else {
+        local = ledger::Receipts::new(workspace).map_err(|_| INVALID)?;
+        &local
+    };
+    let stored = receipts.get(&path).map_err(|_| INVALID)?;
+    let replayed = stored.is_some();
+    let output = if let Some(receipt) = stored {
         if receipt["input_hash"] != c.input_hash {
             return Err(Problem(
                 409,
@@ -156,7 +170,7 @@ pub fn invoke(r: RpcRequest, workspace: &Path) -> Result<Value, Problem> {
             .as_str()
             .map(str::to_string)
             .unwrap_or_else(|| objective.to_string());
-        json!(build_context_bundle(&q, workspace, 5).map_err(|_| INVALID)?)
+        json!(LIVE.context(&q, workspace, 5).map_err(|_| INVALID)?)
     };
     let response = json!({
         "protocol_version": "3.5",
@@ -174,13 +188,12 @@ pub fn invoke(r: RpcRequest, workspace: &Path) -> Result<Value, Problem> {
         }
     });
     if !replayed {
-        storage::atomic(
-            &path,
-            json!({"input_hash": c.input_hash, "response": response})
-                .to_string()
-                .as_bytes(),
-        )
-        .map_err(|_| INVALID)?
+        receipts
+            .save(
+                &path,
+                &json!({"input_hash": c.input_hash, "response": response}),
+            )
+            .map_err(|_| INVALID)?
     }
     Ok(response)
 }
@@ -189,6 +202,7 @@ pub fn invoke(r: RpcRequest, workspace: &Path) -> Result<Value, Problem> {
 struct Service {
     workspace: PathBuf,
     auth: String,
+    receipts: std::sync::Arc<ledger::Receipts>,
 }
 async fn handle(State(s): State<Service>, request: Request) -> Result<Json<Value>, Problem> {
     let header = request
@@ -220,9 +234,11 @@ async fn handle(State(s): State<Service>, request: Request) -> Result<Json<Value
                 .await
                 .map_err(|_| SIZE)?;
             let data = serde_json::from_slice(&bytes).map_err(|_| INVALID)?;
-            tokio::task::spawn_blocking(move || invoke(data, &s.workspace).map(Json))
-                .await
-                .map_err(|_| INVALID)?
+            tokio::task::spawn_blocking(move || {
+                invoke_inner(data, &s.workspace, Some(&s.receipts)).map(Json)
+            })
+            .await
+            .map_err(|_| INVALID)?
         }
         _ => Err(Problem(404, "not_found", "route not found")),
     }
@@ -235,8 +251,10 @@ pub async fn serve(host: &str, port: u16, workspace: PathBuf, token: &str) -> Re
         "NOX_ENGINE_RPC_TOKEN must contain at least 32 characters"
     );
     let listener = tokio::net::TcpListener::bind((host, port)).await?;
+    let workspace = settings::expand(workspace);
     let app = Router::new().fallback(handle).with_state(Service {
-        workspace: settings::expand(workspace),
+        receipts: std::sync::Arc::new(ledger::Receipts::new(&workspace)?),
+        workspace,
         auth: format!("Bearer {token}"),
     });
     axum::serve(listener, app)

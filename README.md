@@ -139,7 +139,7 @@ For a local build, use `cargo build --release --locked` and run either executabl
 
 ### Upgrading from 0.2
 
-Replace calls to `python -m llm_kg` with `llm-kg`. Update any Python API callers to use the Rust library, CLI JSON output, or the NOX context RPC. The Rust release does not install a Python module. Existing TOML files, JSONL records, Markdown pages and operation receipts can stay in place. Run `llm-kg db migrate` before using an existing PostgreSQL workspace. Migration 006 adds decision and import provenance to reasoning traces. The supplied vector column expects 1536 dimensions.
+Replace calls to `python -m llm_kg` with `llm-kg`. Update any Python API callers to use the Rust library, CLI JSON output, or the NOX context RPC. The Rust release does not install a Python module. Existing TOML files, JSONL records, Markdown pages and operation receipts can stay in place. Run `llm-kg db migrate` before using an existing PostgreSQL workspace. Migration 006 adds decision and import provenance to reasoning traces. Migration 007 adds trigram indexes on claim and evidence text. The supplied vector column expects 1536 dimensions.
 
 ### Checks
 
@@ -152,6 +152,16 @@ cargo test --locked
 ```
 
 To include loopback HTTP, simulated model responses, OCR and database integration, point `LLM_KG_TEST_DATABASE_URL` at a dedicated disposable PostgreSQL database with pgvector and run `cargo test --locked -- --include-ignored`. The integration suite applies migrations and writes test data. No live provider keys are required.
+
+## Indexed retrieval
+
+Run `llm-kg index` once after copying an existing workspace. The first search can also build its required indexes on demand. The index contains document text and should have the same access controls as the workspace. Allow extra disk space for SQLite and its write-ahead log during the initial build.
+
+- The CLI uses a local inverted index. Graph upserts update affected rows in an existing index. Changes to JSONL files outside the application cause the affected collection to be rebuilt at the next search. Wiki searches check Markdown paths and file metadata. Avoid concurrent external file edits.
+- RPC loads a read-only snapshot on first lookup. A changed generation reloads affected collections under a shared workspace lock. Claim changes rebuild the in-memory claim postings. Readers check approval, conflicts, validity, document hash and exact quote for every fresh command. Reusing an idempotency key replays the original receipt.
+- Both search paths recognize short identifiers and Han text. Queries without searchable terms return no candidates. Local `basic` uses BM25. Simple `local` questions preserve the earlier lexical ranking. Relationship questions such as `Alpha indirect chain` or `项目甲的依赖关系` use BM25 and bounded graph traversal with reciprocal rank fusion. The keyword heuristic chooses up to three hops. Only recorded connections are traversed. Explicit claim/evidence scopes bypass expansion.
+- CLAW imports can contribute typed edges when accepted claims contain subject, supported predicate, object and matching evidence. Re-ingest a structured source to materialize its new graph edges. Plain text claims remain searchable without triples.
+- `llm-kg corroborate CLAIM_ID` groups active, exact-quote evidence by normalized triple or identical normalized claim text. It reports distinct paths and content hashes, plus other objects for the same subject and predicate. These are review signals. The command leaves approval and conflict state unchanged.
 
 ## PostgreSQL + pgvector
 
@@ -174,12 +184,19 @@ llm-kg db init
 llm-kg db status
 ```
 
-When `LLM_KG_DATABASE_URL` or `[database].url` is configured, ingest writes to PostgreSQL+pgvector and also exports Markdown/JSONL for inspection. Without a database URL, the project falls back to the original local Markdown/JSONL behavior.
+Compose pins pgvector 1.0.0 on PostgreSQL 16. Existing clusters retain their installed extension until a database administrator upgrades it. Check `llm-kg db status` for the installed version. Run `llm-kg db migrate` before serving the new version. Plan time for trigram index creation on large tables.
+
+With a database URL, ingest writes PostgreSQL records and local files. Normal questions combine separate full-text, literal and vector candidates using reciprocal rank fusion. The local graph mode adds a traversal result list. Explicit scopes and decision context continue to use local records. HNSW plan selection depends on table size and planner statistics.
+
+The embedding provider now processes structured imports as well. `llm-kg db backfill` populates missing or changed claim and evidence vectors in resumable batches of 64. Confirm the configured provider and model before running it. An external provider receives the input text and may charge per token. Local-only workspaces require neither PostgreSQL nor an embedding service.
 
 ## CLI
 
 ```bash
 llm-kg ingest raw_sources/markdown/example.md
+llm-kg index
+llm-kg corroborate claim_123
+llm-kg export-history /path/to/new-backup-directory
 llm-kg query "What policies affect Housing Project Alpha?" --mode local
 llm-kg query "What evidence mentions SB 330?" --mode basic
 llm-kg verify claim claim_123
@@ -211,13 +228,13 @@ LLM_KG_DATABASE_URL="" LLM_KG_PROVIDER=mock llm-kg --workspace "$workspace" inge
 llm-kg --workspace "$workspace" --json context "appeal"
 ```
 
-The context provider requires active, accepted claims and evidence bound to a matching document hash and exact quote offsets. Offsets count Unicode characters. A citation without offsets may appear in query results but stays out of decision facts.
+The context provider requires active, accepted claims and evidence bound to a matching document hash and exact quote offsets. Offsets count Unicode characters. When both offsets are missing, ingest binds a unique verbatim occurrence automatically. Ambiguous, partial or mismatched references stay out of decision facts. Long documents are extracted in source windows of up to 15,000 Unicode characters, with overlap at forced boundaries. Each window can incur a wiki and extraction request. Duplicate records are merged before governance checks.
 
 CLAW `llm-kg-import` payloads return `ingest_status: ingested` only when both claims and evidence are present. Empty structured imports return `ingest_status: empty_import`, allowing decision runtimes to keep the case blocked instead of treating an empty write as verified knowledge.
 
 ### NOX Runtime Protocol
 
-Ingest, query, verify, trace and reasoning-trace export can emit NOX RuntimeEvent v1 NDJSON by passing global `--event-stream --runtime-context runtime-command.json` options. Operation receipts under `.llm_kg/operations/` prevent duplicate ingest and trace creation on retry.
+Ingest, query, verify, trace and reasoning-trace export can emit NOX RuntimeEvent v1 NDJSON by passing global `--event-stream --runtime-context runtime-command.json` options. SQLite operation receipts and legacy files under `.llm_kg/operations/` prevent duplicate ingest and trace creation on retry.
 
 Reasoning traces may carry decision/run/step IDs, import request ID, input claim/evidence IDs and evidence snapshot hash. NOX uses these fields to reject traces unrelated to the current decision import.
 
@@ -240,7 +257,8 @@ Reasoning traces may carry decision/run/step IDs, import request ID, input claim
 - `LLM_KG_PDF_PAGE_TIMEOUT_SECONDS` controls the native extraction deadline for each page and defaults to 2 seconds.
 - `LLM_KG_OCR_PROVIDER`: `none` or `openai`; defaults to `none`.
 - `LLM_KG_OCR_MODEL`: OpenAI Vision OCR model; defaults to the configured OpenAI model.
-- `LLM_KG_OCR_MAX_PAGES`: maximum timeout/failed PDF pages to send to OCR; defaults to `25`.
+- `LLM_KG_OCR_MAX_PAGES`: maximum PDF pages to send to OCR; defaults to `25`.
+- `LLM_KG_OCR_LAYOUT=1` opts native-text pages into the configured OCR provider too. This sends rendered page images and can replace native text with OCR output.
 - `LLM_KG_OCR_TIMEOUT_SECONDS`: per-page OCR call timeout; defaults to `30`.
 - `GOOGLE_GEMINI_API_KEY` or `GEMINI_API_KEY`: enables Gemini claim validation.
 - `XAI_API_KEY`: enables xAI claim validation.
@@ -250,12 +268,14 @@ Reasoning traces may carry decision/run/step IDs, import request ID, input claim
 
 ## PDF OCR And Extraction Quality
 
-The CLI uses pdf-extract in an isolated Rust process for each page and stops the process on timeout. The Rust library uses an in-process worker with a receive timeout. When OCR is enabled, pages that fail or time out are rendered with Hayro and sent to OpenAI Vision OCR. The resulting source text keeps explicit page markers such as:
+The CLI uses pdf-extract in an isolated Rust process for each page and stops the process on timeout. The Rust library uses an in-process worker with a receive timeout. When OCR is enabled, blank pages and pages that fail or time out are rendered with Hayro and sent to OpenAI Vision OCR. The resulting source text keeps explicit page markers such as:
 
 ```text
 [Page 12 | ocr_text | provider=openai]
 ...
 ```
+
+Local search indexes PDF pages, tabular text, DOCX table cells and OCR regions as `text_unit` hits. The title includes the page and any available cell coordinates or bounding box. The OCR JSON response may supply a top-left-origin bounding box on a 0–1000 grid. Only in-bounds regions whose text occurs in the transcription are stored. Coordinates come from the provider and require visual confirmation. Plain text OCR responses are also supported. This pipeline retrieves transcriptions and metadata, with no image embedding dependency.
 
 Evidence records preserve `page_number` and `source_mode`, and source wiki pages include an extraction coverage summary. `llm-kg stats` reports extraction quality metrics such as PDF page coverage, OCR evidence count, claims with evidence, claims with page numbers, noisy entity ratio, and relation validity. `llm-kg lint` warns when PDF evidence lacks page numbers or page coverage is low.
 
@@ -340,7 +360,10 @@ Do not put secrets in `llm_kg.toml`. Keep provider API keys in the environment.
 
 - Raw sources are not modified.
 - Wiki pages are written to `wiki/`.
-- Graph records are written to `graph_store/nodes.jsonl`, `edges.jsonl`, `claims.jsonl`, `evidence.jsonl`, `wiki_pages.jsonl`, `reasoning_traces.jsonl`, `cross_validation_runs.jsonl`, `proposals.jsonl`, and `audit_events.jsonl`.
+- Graph JSONL files under `graph_store/` include documents, nodes, edges, claims, evidence, wiki pages, cross-validation runs and proposals.
+- New traces and audit events live in `graph_store/history.sqlite3`. New CLI and RPC receipts live in `.llm_kg/receipts.sqlite3`. These files are durable state. Legacy JSONL history and JSON receipts remain readable. SQLite rows take precedence for matching IDs.
+- For a consistent backup, stop writers and copy the workspace including hidden files and SQLite sidecars. `llm-kg export-history NEW_DIRECTORY` exports merged traces, audit events and receipts in the earlier directory layout. It omits source documents, graph records and wiki pages. To roll back, restore these exported history files over a separate workspace copy before using the earlier binary.
+- `.llm_kg/search-v2.sqlite3` is a disposable local index. With all readers and writers stopped, its files can be moved aside and regenerated with `llm-kg index`. Keep the other workspace files.
 - When configured, PostgreSQL stores `documents`, `text_units`, `wiki_pages`, `claims`, `evidence`, `entities`, `relationships`, `embeddings`, `reasoning_traces`, `ontology_schemas`, `update_proposals`, and `audit_events`.
 
 ## Rust API

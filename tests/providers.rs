@@ -63,6 +63,10 @@ fn pdf_text_page_provenance_and_coverage() -> Result<()> {
     );
     let r: IngestResult = serde_json::from_slice(&out.stdout)?;
     assert!(r.document.content.starts_with("[Page 1 | native_text]"));
+    let result = s.query_knowledge("Policy", 10, "basic", false)?;
+    assert!(result.hits.iter().any(|h| h.kind == "text_unit"
+        && h.evidence_ids.contains(&r.evidence[0].id)
+        && h.title.as_ref().unwrap().contains("page 1")));
     assert_eq!(r.evidence[0].page_number, Some(1));
     assert_eq!(r.evidence[0].source_mode, "native_text");
     assert!(r.wiki_page.content_md.contains("extraction_coverage"));
@@ -276,7 +280,7 @@ fn vision_ocr_renders_png_and_records_provenance() -> Result<()> {
     let (dir, _) = workspace();
     let path = dir.path().join("scan.pdf");
     pdf(&path, "")?;
-    let (url, handle) = server(vec!["Project Alpha requires Policy Beta.".into()])?;
+    let (url, handle) = server(vec![json!({"text":"Project Alpha requires Policy Beta.","regions":[{"text":"Project Alpha","bbox":[1,2,130,80]}]}).to_string()])?;
     let out = cli(dir.path())
         .env("OPENAI_API_KEY", "fake")
         .env("OPENAI_BASE_URL", url)
@@ -292,6 +296,8 @@ fn vision_ocr_renders_png_and_records_provenance() -> Result<()> {
     );
     let r: IngestResult = serde_json::from_slice(&out.stdout)?;
     assert_eq!(r.evidence[0].source_mode, "ocr_text");
+    assert_eq!(r.document.metadata["ocr_regions"][0]["page"], 1);
+    assert!(r.evidence[0].matches_span(&r.document));
     assert_eq!(r.document.metadata["pdf_page_coverage"]["ocr_pages"], 1);
     let calls = handle.join().unwrap();
     assert!(

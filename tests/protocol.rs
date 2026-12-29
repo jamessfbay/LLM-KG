@@ -303,3 +303,25 @@ fn streamed_verification_trace_and_export() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn rpc_fresh_keys_reload_governance_while_retries_replay() -> Result<()> {
+    let (dir, s) = workspace();
+    let mut result = s.ingest_import_payload(Path::new("demo.json"), &claw())?;
+    let call = |key: &str| -> Result<Value> {
+        let mut msg = request();
+        msg["command"]["idempotency_key"] = json!(key);
+        Ok(invoke(from_value(msg)?, dir.path()).unwrap()["reply"]["output"]["facts"].clone())
+    };
+    assert_eq!(call("a")?.as_array().unwrap().len(), 1);
+    result.claims[0].status = "outdated".into();
+    s.store().upsert(&result.claims)?;
+    assert_eq!(call("b")?, json!([]));
+    assert_eq!(call("a")?.as_array().unwrap().len(), 1);
+    let dest = dir.path().join("backup");
+    s.store().export_history(&dest)?;
+    let mut old = request();
+    old["command"]["idempotency_key"] = json!("a");
+    assert_eq!(invoke(from_value(old)?, &dest).unwrap()["replayed"], true);
+    Ok(())
+}
