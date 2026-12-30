@@ -7,12 +7,12 @@ use std::io::{self, BufRead};
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Request {
-    question: String,
-    before: Vec<String>,
-    after: Vec<String>,
-    table: Vec<Vec<String>>,
-    ranked: Vec<String>,
+pub(crate) struct Request {
+    pub(crate) question: String,
+    pub(crate) before: Vec<String>,
+    pub(crate) after: Vec<String>,
+    pub(crate) table: Vec<Vec<String>>,
+    pub(crate) ranked: Vec<String>,
 }
 
 fn terms(s: &str) -> BTreeSet<String> {
@@ -46,7 +46,7 @@ fn terms(s: &str) -> BTreeSet<String> {
         .collect()
 }
 
-fn probe(r: Request) -> Result<Value> {
+pub(crate) fn probe(r: Request) -> Result<Value> {
     ensure!(!r.question.trim().is_empty(), "Missing question");
     let mut docs = Vec::new();
     for (i, s) in r.before.iter().chain(&r.after).enumerate() {

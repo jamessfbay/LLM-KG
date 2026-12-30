@@ -155,6 +155,21 @@ It does not change the default ranking.
 echo '["Revenue?",[{"id":"r1","text":"Revenue 12","header":"2025"}]]' | cargo run --locked --quiet --example numeric_report
 ```
 
+### Development-only FinQA evidence batch
+
+```sh
+cargo build --locked --release --example dev_evidence_batch
+echo '{"question":"Revenue?","pre_text":["USD millions"],"post_text":[],"table":[["2025"],["Revenue","12"]]}' | target/release/examples/dev_evidence_batch
+```
+
+Send one JSON object per stdin line with exactly the four fields shown (all
+text and cells are strings). One process runs numeric ranking and evidence
+probing in order. Each stdout line is the unwrapped `kg-evidence-probe`
+observation (`ranked`, `group`, `table_rows`, `ratio`, `gaps`, `options`), before
+NOX routing. Invalid input, including labels, stops the batch with a nonzero
+exit and a diagnostic on stderr. With both original release CLIs already
+present, run `python3 tests/test_dev_evidence_batch.py` to check parity.
+
 ### Experimental table context
 
 `cargo run --locked --example report_context` accepts one JSON object per
