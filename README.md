@@ -144,6 +144,17 @@ least three slots it can reserve one for a matching source of the other type.
 Results are candidate IDs, never verified facts. For narrative-only search keep
 using the existing search path. Library callers can reuse `ReportIndex`.
 
+For numeric questions only, the experimental `numeric_report` example reads
+one JSON array per line: `[question, passages]`. It returns both the baseline
+and a same-size shortlist (at most five IDs), prioritizing passages with
+numbers from a second, deeper lookup. This can displace notes about units,
+definitions or exceptions. Check those separately before using any value.
+It does not change the default ranking.
+
+```sh
+echo '["Revenue?",[{"id":"r1","text":"Revenue 12","header":"2025"}]]' | cargo run --locked --quiet --example numeric_report
+```
+
 ## Performance comparison
 
 **LLM-KG returned the same five passages in the same order as LightRAG, EdgeQuake and Microsoft GraphRAG on all 240 questions** when the four adapters used identical precomputed vectors. LLM-KG's median cosine lookup took **0.0504 ms**.
