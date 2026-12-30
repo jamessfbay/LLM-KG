@@ -14,29 +14,46 @@ fn has_value(text: &str, data_row: bool) -> bool {
     })
 }
 
-fn retrieve(question: &str, passages: &[ReportPassage]) -> Result<serde_json::Value> {
-    let index = ReportIndex::new(passages)?;
-    let baseline = index.search(question, 5);
-    let values: HashSet<_> = passages
-        .iter()
-        .filter(|row| {
-            has_value(
-                &row.text,
-                row.header.as_ref().is_some_and(|h| !h.trim().is_empty()),
-            )
-        })
-        .map(|row| row.id.as_str())
-        .collect();
-    let mut pool = baseline.clone();
-    for id in index.search(question, 12) {
-        if !pool.contains(&id) {
-            pool.push(id);
-        }
+pub(crate) struct Prepared {
+    index: ReportIndex,
+    values: HashSet<String>,
+}
+
+impl Prepared {
+    pub(crate) fn new(passages: &[ReportPassage]) -> Result<Self> {
+        let index = ReportIndex::new(passages)?;
+        let values = passages
+            .iter()
+            .filter(|row| {
+                has_value(
+                    &row.text,
+                    row.header.as_ref().is_some_and(|h| !h.trim().is_empty()),
+                )
+            })
+            .map(|row| row.id.clone())
+            .collect();
+        Ok(Self { index, values })
     }
-    // Stable rerank: preserve original order within each group and never
-    // add unmatched rows just to fill the budget.
-    pool.sort_by_key(|id| !values.contains(id));
-    pool.truncate(baseline.len());
+
+    pub(crate) fn rank(&self, question: &str) -> (Vec<&str>, Vec<&str>) {
+        let baseline = self.index.search(question, 5);
+        let mut pool = baseline.clone();
+        for id in self.index.search(question, 12) {
+            if !pool.contains(&id) {
+                pool.push(id);
+            }
+        }
+        // Stable rerank: preserve original order within each group and never
+        // add unmatched rows just to fill the budget.
+        pool.sort_by_key(|id| !self.values.contains(*id));
+        pool.truncate(baseline.len());
+        (baseline, pool)
+    }
+}
+
+fn retrieve(question: &str, passages: &[ReportPassage]) -> Result<serde_json::Value> {
+    let prepared = Prepared::new(passages)?;
+    let (baseline, pool) = prepared.rank(question);
     Ok(json!({"baseline": baseline, "numeric": pool}))
 }
 
