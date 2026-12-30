@@ -155,6 +155,22 @@ It does not change the default ranking.
 echo '["Revenue?",[{"id":"r1","text":"Revenue 12","header":"2025"}]]' | cargo run --locked --quiet --example numeric_report
 ```
 
+### Experimental table context
+
+`cargo run --locked --example report_context` accepts one JSON object per
+line and returns a JSON array of candidate IDs. Supply one page per request.
+
+```json
+{"prose_ids":["units","a","b","c"],"tables":[{"header_id":"h","row_ids":["r"],"lead_in_id":"units"}],"ranked":["r","h","a","b","c"]}
+```
+
+This yields `["r","h","a","b","units"]`. The parser must supply the linked
+lead-in or omit it when unknown. Only fifth-ranked prose is replaceable,
+and only when data rows from exactly one table matched. IDs must be unique
+within the page. The example validates references, not semantic relevance.
+It is not enabled by default: recovering context can displace a required
+narrative passage. Use only for offline comparisons.
+
 ## Performance comparison
 
 **LLM-KG returned the same five passages in the same order as LightRAG, EdgeQuake and Microsoft GraphRAG on all 240 questions** when the four adapters used identical precomputed vectors. LLM-KG's median cosine lookup took **0.0504 ms**.
