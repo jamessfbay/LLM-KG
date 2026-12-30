@@ -22,6 +22,8 @@ mod quality;
 mod ranking;
 pub use ranking::{PassageIndex, VectorIndex};
 pub mod readers;
+mod report;
+pub use report::{ReportIndex, ReportPassage};
 mod retrieval;
 pub mod rpc;
 pub mod runtime;

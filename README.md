@@ -129,6 +129,21 @@ The default LLM provider is deterministic `mock`, so the project can run offline
 
 OpenAI extraction uses Structured Outputs for claims, evidence, entities, and relations. Malformed OpenAI extraction responses fail clearly by default; set `LLM_KG_OPENAI_FALLBACK_TO_MOCK=true` only when you explicitly want deterministic mock fallback for local experiments.
 
+## Mixed report retrieval
+
+For one local report, pass an array of passages with unique source IDs, text and
+an optional column header for table rows. Use the original row and note IDs for
+follow-up evidence inspection. No model, database ingestion or approval is involved.
+
+```sh
+llm-kg report-search examples/report-passages.json "What changed in services revenue in 2025?" --top-k 3
+```
+
+The opt-in command blends lexical rankings with and without headers. With at
+least three slots it can reserve one for a matching source of the other type.
+Results are candidate IDs, never verified facts. For narrative-only search keep
+using the existing search path. Library callers can reuse `ReportIndex`.
+
 ## Performance comparison
 
 **LLM-KG returned the same five passages in the same order as LightRAG, EdgeQuake and Microsoft GraphRAG on all 240 questions** when the four adapters used identical precomputed vectors. LLM-KG's median cosine lookup took **0.0504 ms**.

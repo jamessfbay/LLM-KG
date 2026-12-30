@@ -60,6 +60,13 @@ enum Command {
     },
     /// Cluster evidence-backed facts.
     Communities,
+    /// Rank a local JSON array of report passages. Does not ingest or verify them.
+    ReportSearch {
+        path: PathBuf,
+        question: String,
+        #[arg(long, default_value_t = 5)]
+        top_k: usize,
+    },
     /// Write a new standalone interactive HTML atlas.
     Graph {
         #[arg(long)]
@@ -288,6 +295,7 @@ impl Command {
             Self::TimelineInit => "timeline-init",
             Self::Conflicts { .. } => "conflicts",
             Self::Search { .. } => "search",
+            Self::ReportSearch { .. } => "report-search",
             Self::Communities => "communities",
             Self::Graph { .. } => "graph",
             Self::Remember { .. } => "remember",
@@ -343,6 +351,15 @@ fn run(cli: Cli) -> Result<u8> {
             top_k,
         } => print_json(&s.search(&question, &mode, top_k)?)?,
         Command::Communities => print_json(&s.store().communities()?)?,
+        Command::ReportSearch {
+            path,
+            question,
+            top_k,
+        } => {
+            let rows: Vec<ReportPassage> = serde_json::from_slice(&fs::read(path)?)?;
+            let index = ReportIndex::new(&rows)?;
+            print_json(&json!({"passage_ids":index.search(&question, top_k), "verified":false}))?;
+        }
         Command::Graph { output } => {
             s.store().export_graph(&output)?;
             print_json(&json!({"output":output}))?
